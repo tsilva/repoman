@@ -8,6 +8,7 @@ final class WebsiteTrafficStore: ObservableObject {
     @Published private(set) var isRefreshing = false
     @Published private(set) var configurationMessage: String?
     @Published private var cache: [CacheKey: Entry] = [:]
+    @Published private var loadingQueries: Set<CacheKey> = []
     private struct CacheKey: Hashable { let query: WebsiteTrafficQuery; let period: WebsiteTrafficPeriod }
     private struct Entry {
         let report: WebsiteTrafficReport?
@@ -25,6 +26,11 @@ final class WebsiteTrafficStore: ObservableObject {
     func report(for site: WebsiteTrafficSite) -> WebsiteTrafficReport? {
         guard let query = site.query else { return nil }
         return cache[CacheKey(query: query, period: period)]?.report
+    }
+
+    func isLoading(_ site: WebsiteTrafficSite) -> Bool {
+        guard let query = site.query else { return false }
+        return loadingQueries.contains(CacheKey(query: query, period: period))
     }
 
     func isStale(_ site: WebsiteTrafficSite) -> Bool {
@@ -79,7 +85,10 @@ final class WebsiteTrafficStore: ObservableObject {
             return
         }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer {
+            loadingQueries.removeAll()
+            isRefreshing = false
+        }
         let selectedPeriod = period
         if force || !configured || Date() >= nextConfigurationRead {
             let configurationURL = self.configurationURL
@@ -110,14 +119,17 @@ final class WebsiteTrafficStore: ObservableObject {
             var pending = due.makeIterator()
             for _ in 0..<4 {
                 guard let query = pending.next() else { break }
+                loadingQueries.insert(CacheKey(query: query, period: selectedPeriod))
                 group.addTask(priority: .utility) { (query, try? query.load(period: selectedPeriod)) }
             }
             for await (query, report) in group {
+                loadingQueries.remove(CacheKey(query: query, period: selectedPeriod))
                 guard !Task.isCancelled, period == selectedPeriod else { group.cancelAll(); continue }
                 let key = CacheKey(query: query, period: selectedPeriod)
                 cache[key] = Entry(report: report ?? cache[key]?.report, failed: report == nil,
                                    retryAt: Date().addingTimeInterval(report == nil ? 300 : 3600))
                 if let next = pending.next() {
+                    loadingQueries.insert(CacheKey(query: next, period: selectedPeriod))
                     group.addTask(priority: .utility) { (next, try? next.load(period: selectedPeriod)) }
                 }
             }

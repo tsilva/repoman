@@ -111,8 +111,10 @@ private final class TrafficVerifier: NSObject, NSApplicationDelegate {
         let configuration = directory.appendingPathComponent("analytics.json")
         let script = #"""
         #!/usr/bin/python3
-        import json,sys
+        import json,pathlib,sys,time
         body=json.load(sys.stdin)
+        while (pathlib.Path(__file__).parent/'hold').exists():
+            time.sleep(0.01)
         result={'metricHeaders':body['metrics'],'metadata':{'timeZone':'Europe/Lisbon'}}
         if body['dimensions'][0]['name']=='date':
             result.update(dimensionHeaders=body['dimensions'],rowCount=0)
@@ -130,9 +132,29 @@ private final class TrafficVerifier: NSObject, NSApplicationDelegate {
         try check(traffic.totals.engagement == 0.6, "Engagement numerator/denominator incorrect")
         let site = traffic.sites[0]
         try check(traffic.report(for: site)?.days.count == 30, "Wrong daily window")
+        try check(!traffic.isLoading(site), "Finished query retained its loading indicator")
+        let hold = directory.appendingPathComponent("hold")
+        try Data().write(to: hold)
+        let refresh = Task { await traffic.refresh(demo: false, force: true) }
+        for _ in 0..<100 {
+            if traffic.isLoading(site) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let queryStarted = traffic.isLoading(site) && traffic.isRefreshing
+        let retainedReport = traffic.report(for: site)?.current.sessions == 100
+        traffic.period = .week
+        let otherPeriodIdle = !traffic.isLoading(site)
+        traffic.period = .month
+        let originalPeriodLoading = traffic.isLoading(site)
+        try FileManager.default.removeItem(at: hold)
+        await refresh.value
+        try check(queryStarted && retainedReport, "Running query did not expose loading while preserving cached traffic")
+        try check(otherPeriodIdle && originalPeriodLoading, "Query loading was not scoped to its period")
+        try check(!traffic.isLoading(site) && !traffic.isRefreshing, "Successful query did not clear loading")
         try "#!/bin/sh\nexit 1\n".write(to: reader, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: reader.path)
         await traffic.refresh(demo: false, force: true)
+        try check(!traffic.isLoading(site) && !traffic.isRefreshing, "Failed query did not clear loading")
         try check(traffic.report(for: site)?.current.sessions == 100 && traffic.isStale(site), "Failed refresh discarded last good report")
         try check(!traffic.hasReports && traffic.totals.sessions == 0, "Stale data included in fresh portfolio totals")
         traffic.period = .week

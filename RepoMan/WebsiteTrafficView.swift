@@ -241,19 +241,18 @@ struct WebsiteTrafficView: View {
                     }
                 }
             }
-            Divider().overlay(Theme.border)
-            HStack {
-                if traffic.isRefreshing {
-                    ProgressView().controlSize(.mini)
-                    Text("Updating traffic…")
-                } else if let updated = traffic.lastUpdated {
-                    Text("Updated \(updated, style: .relative) ago · Hourly refresh")
-                } else if !traffic.sites.isEmpty {
-                    Text("Traffic unavailable · Retry or renew reader access")
+            if traffic.lastUpdated != nil || (!traffic.isRefreshing && !traffic.sites.isEmpty) {
+                Divider().overlay(Theme.border)
+                HStack {
+                    if let updated = traffic.lastUpdated {
+                        Text("Updated \(updated, style: .relative) ago · Hourly refresh")
+                    } else {
+                        Text("Traffic unavailable · Retry or renew reader access")
+                    }
+                    Spacer()
                 }
-                Spacer()
+                .font(.system(size: 11)).foregroundStyle(Theme.secondary).padding(.horizontal, 16).frame(height: 36)
             }
-            .font(.system(size: 11)).foregroundStyle(Theme.secondary).padding(.horizontal, 16).frame(height: 36)
         }
         .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
         .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border))
@@ -275,13 +274,22 @@ struct WebsiteTrafficView: View {
     private func siteRow(_ site: WebsiteTrafficSite) -> some View {
         let report = traffic.report(for: site)
         let stale = traffic.isStale(site)
+        let loading = traffic.isLoading(site)
         return Button {
             expandedSite = expandedSite == site.id ? nil : site.id
         } label: {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(site.hostname).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
-                    if stale || (report == nil && !traffic.isRefreshing) {
+                    HStack(spacing: 6) {
+                        Text(site.hostname).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                        if loading {
+                            ProgressView().controlSize(.mini)
+                                .frame(width: 12, height: 12)
+                                .accessibilityLabel("Updating traffic for \(site.hostname)")
+                                .accessibilityIdentifier("website-traffic-loading-\(site.id)")
+                        }
+                    }
+                    if !loading && (stale || (report == nil && !traffic.isRefreshing)) {
                         Text(stale ? "Stale · refresh unavailable" : (site.query == nil ? "Website binding needs review" : "Traffic unavailable"))
                             .font(.system(size: 10)).foregroundStyle(Theme.amber)
                     }
@@ -309,11 +317,10 @@ struct WebsiteTrafficView: View {
             .foregroundStyle(stale ? Theme.secondary : Theme.primary)
             .padding(.horizontal, 16).frame(height: 48)
             .background(expandedSite == site.id ? Theme.selection : Color.clear)
-            .drawingGroup()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(site.hostname), \(report.map { "\($0.current.sessions) sessions" } ?? "traffic unavailable")\(stale ? ", stale" : "")")
+        .accessibilityLabel("\(site.hostname), \(report.map { "\($0.current.sessions) sessions" } ?? "traffic unavailable")\(loading ? ", updating traffic" : (stale ? ", stale" : ""))")
         .help("Show traffic sources and landing pages. \(site.repository)")
     }
 
