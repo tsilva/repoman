@@ -35,6 +35,12 @@ final class RepositorySkillChecksTests: XCTestCase {
         try await expectStatus(.findings)
     }
 
+    func testJSONShortNameSharesThePolicyManifest() async throws {
+        try write(".repoman.json", #"{"version":1,"short-name":"Compact_Label","stashAgeDays":90}"#)
+        try skill("skills/compact-label_run-checks", name: "compact-label_run-checks")
+        try await expectStatus(.passed, remote: "https://github.com/user/long-repository-name-for-fixture.git")
+    }
+
     func testInvalidMetadataFallsBackToRemoteInsteadOfTemporaryFolder() async throws {
         try write(".repo-metadata.toml", "short-name = 123\n")
         try skill("skills/fixture_do-work", name: "fixture_do-work")
@@ -154,6 +160,95 @@ final class RepositorySkillChecksTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("skills/unprefixed/SKILL.md")), source)
     }
 
+    func testVerifiedImportedOriginsPreserveIDsForBothLockVersions() async throws {
+        for (version, hash) in [(1, "4071accb2b87187de55bc88f4bc8b11763d4562010c4bff2d8ba7b5f14c87190"),
+                                (2, "6cf7e1c820859fabbe9fcc2ef8b6d156c04c4799a2f00f71baf9f4884d19d675")] {
+            try importedFixture()
+            try originLock(version: version, hash: hash)
+            if version == 2 { try write(".agents/skills/neon/metadata.json", "excluded by upstream v2") }
+            let before = try Data(contentsOf: root.appendingPathComponent(".agents/skills/neon/SKILL.md"))
+            let report = try await inspect()
+            XCTAssertEqual(report.status(for: RepositorySkillChecks.id), .passed)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(".agents/skills/neon/SKILL.md")), before)
+            if version == 2 { try FileManager.default.removeItem(at: root.appendingPathComponent(".agents/skills/neon/metadata.json")) }
+        }
+    }
+
+    func testModifiedImportStaysUnknownAndOwnedViolationsRemainVisible() async throws {
+        try importedFixture()
+        try originLock(version: 2)
+        try write(".agents/skills/neon/docs/guide.txt", "modified")
+        try skill("skills/unprefixed", name: "unprefixed")
+        let report = try await inspect()
+        XCTAssertEqual(report.status(for: RepositorySkillChecks.id), .incomplete)
+        XCTAssertEqual(report.findings().map(\.subject), ["skills/unprefixed/SKILL.md"])
+        XCTAssertTrue(report.unavailableChecks[RepositorySkillChecks.id]?.contains("locked origin") == true)
+    }
+
+    func testAmbiguousOriginsDoNotProveOwnershipOrHideClearOwnerIdentity() async throws {
+        try importedFixture()
+        try skill("skills/fixture_work", name: "fixture_wrong")
+        for entry in [
+            #"{"source":"other/skills","sourceType":"local","computedHash":"x"}"#,
+            #"{"source":"other/skills","sourceType":"github","skillPath":"../neon/SKILL.md","computedHash":"x"}"#,
+            #"{"source":"other/skills","sourceType":"github","sourceUrl":"https://github.com/different/skills"}"#,
+            #"{"source":"other/skills","sourceType":"github"}"#
+        ] {
+            try write("skills-lock.json", "{\"version\":2,\"skills\":{\"neon\":" + entry + "}}")
+            let report = try await inspect()
+            XCTAssertEqual(report.status(for: RepositorySkillChecks.id), .incomplete)
+            XCTAssertEqual(report.findings().map(\.subject), ["skills/fixture_work/SKILL.md#name"])
+        }
+        try write("skills-lock.json", "{broken")
+        let malformed = try await inspect()
+        XCTAssertEqual(malformed.status(for: RepositorySkillChecks.id), .incomplete)
+        XCTAssertTrue(malformed.findings().contains { $0.subject == "skills/fixture_work/SKILL.md#name" })
+    }
+
+    func testOwnRepositoryOriginStillRequiresOwnerNaming() async throws {
+        try importedFixture()
+        try originLock(version: 2, source: "user/fixture")
+        let report = try await inspect()
+        XCTAssertEqual(report.status(for: RepositorySkillChecks.id), .findings)
+        XCTAssertEqual(report.findings().map(\.subject), [".agents/skills/neon/SKILL.md"])
+    }
+
+    func testProviderClaimWithoutLockIsOnlyAnUnverifiedLead() async throws {
+        try write(".agents/skills/neon/SKILL.md", "---\nname: neon\nmetadata:\n  source: https://github.com/neondatabase/agent-skills\n---\n")
+        let report = try await inspect()
+        XCTAssertEqual(report.status(for: RepositorySkillChecks.id), .incomplete)
+        XCTAssertTrue(report.findings().isEmpty)
+    }
+
+    func testOriginLinksAndOversizedFilesStayUnknownWithoutReadingOutside() async throws {
+        try importedFixture(); try originLock(version: 2)
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("origin-outside-" + UUID().uuidString)
+        try Data("outside".utf8).write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        let link = root.appendingPathComponent(".agents/skills/neon/linked.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: outside)
+        let linked = try await inspect()
+        XCTAssertEqual(linked.status(for: RepositorySkillChecks.id), .incomplete)
+        XCTAssertTrue(linked.findings().isEmpty)
+        XCTAssertEqual(try Data(contentsOf: outside), Data("outside".utf8))
+        try FileManager.default.removeItem(at: link)
+        try Data(repeating: 65, count: 1_048_577).write(to: root.appendingPathComponent(".agents/skills/neon/huge.txt"))
+        let oversized = try await inspect()
+        XCTAssertEqual(oversized.status(for: RepositorySkillChecks.id), .incomplete)
+    }
+
+    private func importedFixture() throws {
+        try skill(".agents/skills/neon", name: "neon")
+        try write(".agents/skills/neon/docs/guide.txt", "first\r\nsecond\r\n")
+        try Data([97, 13, 10, 0]).write(to: root.appendingPathComponent(".agents/skills/neon/binary.bin"))
+        try Data().write(to: root.appendingPathComponent(".agents/skills/neon/empty.txt"))
+    }
+    private func originLock(version: Int, hash: String = "6cf7e1c820859fabbe9fcc2ef8b6d156c04c4799a2f00f71baf9f4884d19d675", source: String = "neondatabase/agent-skills") throws {
+        let object: [String: Any] = ["version": version, "skills": ["neon": ["source": source, "sourceType": "github", "skillPath": "skills/neon/SKILL.md", "computedHash": hash]]]
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        try data.write(to: root.appendingPathComponent("skills-lock.json"))
+    }
+
     private func skill(_ directory: String, name: String) throws {
         try write(directory + "/SKILL.md", "---\nname: \(name)\ndescription: A useful fixture.\n---\n# Fixture\n")
     }
@@ -172,10 +267,4 @@ final class RepositorySkillChecksTests: XCTestCase {
             rootFiles: try FileManager.default.contentsOfDirectory(atPath: root.path))
         return await RepositoryIssueCatalog(checks: RepositorySkillChecks.checks()).inspect(snapshot)
     }
-    func testJSONShortNameSharesThePolicyManifest() async throws {
-        try write(".repoman.json", #"{"version":1,"short-name":"Compact_Label","stashAgeDays":90}"#)
-        try skill("skills/compact-label_run-checks", name: "compact-label_run-checks")
-        try await expectStatus(.passed, remote: "https://github.com/user/long-repository-name-for-fixture.git")
-    }
-
 }

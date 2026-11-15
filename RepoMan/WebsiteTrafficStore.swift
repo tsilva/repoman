@@ -3,6 +3,11 @@ import Foundation
 
 @MainActor
 final class WebsiteTrafficStore: ObservableObject {
+    enum Scope: Equatable {
+        case all
+        case repository(String?)
+    }
+    @Published var scope: Scope
     @Published var period: WebsiteTrafficPeriod = .month
     @Published private(set) var sites: [WebsiteTrafficSite] = []
     @Published private(set) var isRefreshing = false
@@ -19,8 +24,18 @@ final class WebsiteTrafficStore: ObservableObject {
     private var nextConfigurationRead = Date.distantPast
     private let configurationURL: URL
 
-    init(configurationURL: URL? = nil) {
+    init(configurationURL: URL? = nil, scope: Scope = .all) {
         self.configurationURL = configurationURL ?? RepositoryStore.analyticsConfigurationURL
+        self.scope = scope
+    }
+
+    var visibleSites: [WebsiteTrafficSite] {
+        switch scope {
+        case .all: return sites
+        case .repository(let repository):
+            guard let repository else { return [] }
+            return sites.filter { $0.repository.components(separatedBy: ", ").contains(repository) }
+        }
     }
 
     func report(for site: WebsiteTrafficSite) -> WebsiteTrafficReport? {
@@ -39,7 +54,7 @@ final class WebsiteTrafficStore: ObservableObject {
         return entry.failed || Date().timeIntervalSince(report.fetchedAt) >= 3600
     }
 
-    var reportingSites: [WebsiteTrafficSite] { sites.filter { report(for: $0) != nil && !isStale($0) } }
+    var reportingSites: [WebsiteTrafficSite] { visibleSites.filter { report(for: $0) != nil && !isStale($0) } }
     var hasReports: Bool { !reportingSites.isEmpty }
     var lastUpdated: Date? { reportingSites.compactMap { report(for: $0)?.fetchedAt }.min() }
 
@@ -143,7 +158,7 @@ final class WebsiteTrafficStore: ObservableObject {
         let users = [6842, 3126, 2087, 1412, 986, 804, 0, 0]
         let engagement = [0.682, 0.618, 0.741, 0.593, 0.546, 0.482, 0, 0]
         sites = names.map {
-            WebsiteTrafficSite(repository: "example/\($0)", hostname: "\($0).tsilva.eu",
+            WebsiteTrafficSite(repository: "tsilva/\($0)", hostname: "\($0).tsilva.eu",
                                query: WebsiteTrafficQuery(reader: "/demo", propertyId: "1", hostname: "\($0).tsilva.eu"))
         }
         let zone = TimeZone(identifier: "Europe/Lisbon")!

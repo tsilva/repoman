@@ -29,6 +29,10 @@ struct WebsiteTrafficView: View {
                 if let message = traffic.configurationMessage {
                     ContentUnavailableView("Website traffic", systemImage: "chart.xyaxis.line", description: Text(message))
                         .frame(height: 300)
+                } else if traffic.visibleSites.isEmpty, traffic.scope != .all {
+                    ContentUnavailableView("No website traffic configured", systemImage: "chart.xyaxis.line",
+                        description: Text("Select another repository or choose All repositories."))
+                        .frame(height: 300)
                 } else {
                     summary
                     dailyChart
@@ -40,6 +44,7 @@ struct WebsiteTrafficView: View {
         }
         .foregroundStyle(Theme.primary)
         .background(Theme.background)
+        .onChange(of: traffic.scope) { _, _ in expandedSite = nil }
         .task(id: traffic.period) {
             expandedSite = nil
             await traffic.refresh(demo: isDemo)
@@ -106,9 +111,9 @@ struct WebsiteTrafficView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Coverage").font(.system(size: 12)).foregroundStyle(Theme.secondary)
                 HStack(spacing: 7) {
-                    Circle().fill(traffic.reportingSites.count == traffic.sites.count && !traffic.sites.isEmpty ? Theme.green : Theme.amber)
+                    Circle().fill(traffic.reportingSites.count == traffic.visibleSites.count && !traffic.visibleSites.isEmpty ? Theme.green : Theme.amber)
                         .frame(width: 7, height: 7)
-                    Text("\(traffic.reportingSites.count) / \(traffic.sites.count) reporting")
+                    Text("\(traffic.reportingSites.count) / \(traffic.visibleSites.count) reporting")
                         .font(.system(size: 14, weight: .medium))
                 }
             }
@@ -199,7 +204,7 @@ struct WebsiteTrafficView: View {
     }
 
     private var sortedSites: [WebsiteTrafficSite] {
-        traffic.sites.sorted { left, right in
+        traffic.visibleSites.sorted { left, right in
             let a = traffic.report(for: left), b = traffic.report(for: right)
             if (a == nil) != (b == nil) { return a != nil }
             if sort == .website { return ascending ? left.hostname < right.hostname : left.hostname > right.hostname }
@@ -241,7 +246,7 @@ struct WebsiteTrafficView: View {
                     }
                 }
             }
-            if traffic.lastUpdated != nil || (!traffic.isRefreshing && !traffic.sites.isEmpty) {
+            if traffic.lastUpdated != nil || (!traffic.isRefreshing && !traffic.visibleSites.isEmpty) {
                 Divider().overlay(Theme.border)
                 HStack {
                     if let updated = traffic.lastUpdated {

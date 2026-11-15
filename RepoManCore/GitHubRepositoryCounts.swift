@@ -18,6 +18,12 @@ struct GitHubRepositoryCountsEntry: Codable, Sendable {
 enum GitHubRepositoryCountsQuery {
     static let batchSize = 50
 
+    static func query(count: Int) -> String {
+        let variables = (0..<count).flatMap { ["$owner\($0): String!", "$name\($0): String!"] }
+        let fields = (0..<count).map { "r\($0): repository(owner: $owner\($0), name: $name\($0)) { stargazerCount forkCount }" }
+        return "query(\(variables.joined(separator: ", "))) { \(fields.joined(separator: " ")) }"
+    }
+
     static func key(for remote: String?) -> String? {
         GitHubCI.repository(remote).map { "\($0.owner)/\($0.name)".lowercased() }
     }
@@ -26,18 +32,13 @@ enum GitHubRepositoryCountsQuery {
     // prevent its neighbors in the batch from updating.
     static func load(_ keys: [String], executable: URL? = nil) throws -> [String: GitHubRepositoryCounts] {
         precondition(!keys.isEmpty && keys.count <= batchSize)
-        var variables: [String] = []
-        var fields: [String] = []
         var arguments: [String] = []
         for (index, key) in keys.enumerated() {
             let parts = key.split(separator: "/", maxSplits: 1)
-            variables += ["$owner\(index): String!", "$name\(index): String!"]
-            fields.append("r\(index): repository(owner: $owner\(index), name: $name\(index)) { stargazerCount forkCount }")
             arguments += ["-f", "owner\(index)=\(parts[0])", "-f", "name\(index)=\(parts[1])"]
         }
-        let query = "query(\(variables.joined(separator: ", "))) { \(fields.joined(separator: " ")) }"
-        let data = try GitHubCLI.run(["api", "graphql", "--hostname", "github.com", "-f", "query=" + query] + arguments,
-                                     executable: executable, allowPartialOutput: true)
+        let data = try GitHubCLI.run(["api", "graphql", "--hostname", "github.com", "-f", "query=" + query(count: keys.count)] + arguments,
+                                     executable: executable, allowPartialOutput: true, githubAuthentication: true)
         let response = try JSONDecoder().decode(Response.self, from: data)
         guard let results = response.data else {
             throw InspectionError.blocked("GitHub did not return repository counts.")

@@ -96,7 +96,7 @@ All traffic reports exclude activity geolocated to Portugal (`countryId = PT`) b
 
 RepoMan does not identify or subtract Lighthouse visits from already collected reports. The shared `tsilva/.github` Lighthouse CI workflow blocks Google Tag Manager and Google Analytics network requests during audits to prevent collection. Audits using other configurations or run before that blocking was enabled may still be present. GA4's [automatic known-bot exclusion](https://support.google.com/analytics/answer/9888366) does not provide a Lighthouse-specific guarantee.
 
-The **Traffic** toolbar tab opens a portfolio overview using the same approved historical reader and local website bindings. Choose 7, 30 (the default), or 90 complete calendar days and optionally compare the preceding equal-length period. The view shows sessions, pageviews, engagement, coverage, daily sessions, and a sortable website table with full-window active users and sparklines. Click a website row to load its top five session channels and landing pages. Selecting a repository in the sidebar returns to its inspection view. The overview fits the available pane width and uses the dashboard’s thin, trackless vertical scrollbar, without horizontal scrolling.
+The **Traffic** toolbar tab opens traffic for the currently selected repository using the same approved historical reader and local website bindings. Select **All repositories** in the sidebar to see the portfolio overview. Selecting another repository filters the traffic view in place; returning to Traffic from another tab resets it to the selected repository. Repositories without website bindings show an empty state. Choose 7, 30 (the default), or 90 complete calendar days and optionally compare the preceding equal-length period. The view shows sessions, pageviews, engagement, coverage, daily sessions, and a sortable website table with full-window active users and sparklines. Click a website row to load its top five session channels and landing pages. The overview fits the available pane width and uses the dashboard’s thin, trackless vertical scrollbar, without horizontal scrolling.
 
 The overview reads all configured website bindings, independently of sidebar search or whether their repositories are currently selected. It requires explicit production `hostnames`; it does not infer domains or silently use unfiltered property totals. Each hostname is a separate row, with identical property/hostname bindings deduplicated. Conflicting property mappings for the same hostname remain unavailable until corrected. Coverage describes this configured inventory, not every live domain in a hosting account. An unconfigured website requires a reviewed property grant, reader allowlist entry, and local binding before it can be reported.
 
@@ -133,6 +133,13 @@ Set `hostnames` to the site's production hostnames when it shares a property. Th
 Both executables accept `--request-json PROPERTY_ID`, read the corresponding GA4 Data API request on stdin, and return the raw GA4 report JSON on stdout. The historical reader calls `runReport`. The Realtime reader calls `runRealtimeReport` with the default 30-minute window. Readers must accept the Portugal exclusion combined with the hostname or stream filter in an `andGroup`; validators that accept only a bare stream filter need this narrowly scoped compatibility update. An existing launcher restricted to `runReport` works as `reportReader`; omit `realtimeReader` until its separate approved route is available. The readers own property allowlists and authentication. Configure or renew access outside the app through the approved credential broker.
 
 RepoMan checks for updates in the background. It reuses seven-day results for one hour and Realtime results for one minute. **Refresh All** also requests fresh data when a traffic refresh is idle. A dash indicates unavailable data, zero indicates a successful report with no active users, and a tilde marks a stale value. Hover over the counts to see the last successful fetch time.
+
+For a shared runner or a reader with different flags, set optional `reportArguments`
+and `realtimeArguments` arrays. Each replaces the default
+`["--request-json", "{property}"]` argument vector and must contain exactly one
+`"{property}"` token. RepoMan replaces that token with the validated property ID;
+it never invokes a shell. Keep the executable in the matching reader field.
+This supports an approved runner directly, without a separate wrapper script.
 
 ## Search Console access
 

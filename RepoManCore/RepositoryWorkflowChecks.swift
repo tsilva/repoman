@@ -17,21 +17,27 @@ enum RepositoryWorkflowChecks {
                 }
                 return findings
             }),
-            CheckSupport.check("ci.suppressedFailures", "Validation failures are suppressed", .ci, "exclamationmark.shield", inspect: { context, _ in
-                var findings: [RepositoryFinding] = []
-                for (path, source) in try CheckSupport.applicableWorkflows(context) {
+            CheckSupport.fileCheck("ci.suppressedFailures", "Validation failures are suppressed", .ci, "exclamationmark.shield",
+                paths: { try CheckSupport.applicableWorkflows($0).map { $0.0 } }, evaluate: { context, _, path in
                     var evidence: [String] = []
+                    var needsControlFlowReview = false
                     for step in try context.workflowSteps(path) {
                         let command = step.commands.joined(separator: "\n")
                         guard WorkflowCoverage.validationCommand(command) else { continue }
-                        if step.toleratesFailure || CheckSupport.matches(command, #"(?:\|\|\s*(?:true\b|exit\s+0\b)|set\s+\+e\b|(?:^|[;\n])\s*exit\s+0\b)"#) {
+                        if step.toleratesFailure || CheckSupport.matches(command, #"(?:\|\|\s*(?:true\b|exit\s+0\b)|(?:^|[;\n])\s*exit\s+0\b)"#) {
                             evidence.append("\(step.label) runs validation while allowing a failure. Review whether this is an intentional optional diagnostic.")
+                        } else if CheckSupport.matches(command, #"set\s+\+e\b"#) {
+                            // A wrapper may capture and propagate the validation status after diagnostics.
+                            needsControlFlowReview = true
                         }
                     }
-                    if !evidence.isEmpty { findings.append(CheckSupport.finding(context, "ci.suppressedFailures", path, "Validation failures are suppressed", evidence.joined(separator: "\n"), .ci, "exclamationmark.shield")) }
-                }
-                return findings
-            })
+                    let findings = evidence.isEmpty ? [] : [CheckSupport.finding(context, "ci.suppressedFailures", path,
+                        "Validation failures are suppressed", evidence.joined(separator: "\n"), .ci, "exclamationmark.shield")]
+                    if needsControlFlowReview {
+                        return .partial(findings, "\(path): Validation uses set +e; review whether its exit status is propagated. Shell control flow is outside this check's scope.")
+                    }
+                    return .findings(findings)
+                })
         ]
     }
 }

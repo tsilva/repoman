@@ -182,7 +182,103 @@ enum GitHubCI {
     private struct Workflow: Decodable { let name: String }
 }
 
-/// GUI launches often have a minimal PATH. Reuse gh's login without reading credentials.
+/// An explicit native session applies only to GitHub API consumers, never generic helpers.
+enum GitHubVault {
+    static let variable = "REPOMAN_GITHUB_AGENT_VAULT"
+    static let marker = "repoman-native-v1"
+    static let placeholder = "repoman_github_proxy_placeholder"
+    static let failure = "GitHub Agent Vault access is unavailable. Use the reviewed native session, placeholder and CA; no credential fallback was attempted."
+    static let queries = Set([GitHubCI.query, GitHubRepositoryVisibility.query, GitHubTagline.query,
+                              GitHubTagline.readmeQuery, RepositoryDependabotChecks.query]
+                             + (1...GitHubRepositoryCountsQuery.batchSize).map { GitHubRepositoryCountsQuery.query(count: $0) })
+
+    static func environment(_ source: [String: String], arguments: [String]) throws -> [String: String]? {
+        guard source[variable] != nil || source["INFISICAL_AGENT_VAULT_URL"] != nil else { return nil }
+        func reject() throws -> Never { throw InspectionError.blocked(failure) }
+        guard source[variable] == marker, source["INFISICAL_AGENT_VAULT_URL"] == "https://app.infisical.com",
+              source["GH_TOKEN"] == placeholder, let proxy = source["HTTPS_PROXY"],
+              let url = URLComponents(string: proxy), url.scheme == "http", url.host == "127.0.0.1", url.port == 8283,
+              url.password?.isEmpty == false, ["", "/"].contains(url.path), url.query == nil, url.fragment == nil,
+              source["HTTP_PROXY"] == proxy,
+              ["http_proxy", "https_proxy"].allSatisfy({ source[$0] == nil || source[$0] == proxy }),
+              ["NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"].allSatisfy({ source[$0]?.isEmpty ?? true }),
+              let ca = source["SSL_CERT_FILE"], ca.hasPrefix("/"),
+              URL(fileURLWithPath: ca).resolvingSymlinksInPath().path == ca,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: ca),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              ["GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"].allSatisfy({ source[$0]?.isEmpty ?? true }) else { try reject() }
+        try validate(arguments)
+        // Never let gh consult a user config, stored login, extensions, hooks or inherited diagnostics.
+        var result = ["PATH": "/usr/bin:/bin", "GH_TOKEN": placeholder, "GH_CONFIG_DIR": "/var/empty/repoman-agent-vault",
+                      "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat", "GH_NO_UPDATE_NOTIFIER": "1",
+                      "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1", "SSL_CERT_FILE": ca,
+                      "INFISICAL_AGENT_VAULT_URL": "https://app.infisical.com", variable: marker,
+                      "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy,
+                      "NO_PROXY": "", "no_proxy": ""]
+        if let home = source["HOME"] { result["HOME"] = home }
+        return result
+    }
+
+    static func validate(_ arguments: [String]) throws {
+        func reject() throws -> Never { throw InspectionError.blocked(failure) }
+        guard arguments.first == "api" else { try reject() }
+        var endpoint: String?, host: String?, method: String?, query: String?
+        var index = 1
+        while index < arguments.count {
+            let argument = arguments[index]
+            if ["--hostname", "--method", "--raw-field", "-f", "-H"].contains(argument) {
+                guard index + 1 < arguments.count else { try reject() }
+                let value = arguments[index + 1]
+                switch argument {
+                case "--hostname":
+                    guard host == nil else { try reject() }; host = value
+                case "--method":
+                    guard method == nil else { try reject() }; method = value
+                case "-H":
+                    guard ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2026-03-10"].contains(value) else { try reject() }
+                default:
+                    let field = value.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                    guard field.count == 2 else { try reject() }
+                    if field[0] == "query" {
+                        guard query == nil, queries.contains(String(field[1])) else { try reject() }
+                        query = String(field[1])
+                    } else {
+                        guard CheckSupport.matches(String(field[0]), #"^(?:owner[0-9]*|name[0-9]*|ref|path|cursor)$"#) else { try reject() }
+                    }
+                }
+                index += 2
+            } else {
+                guard !argument.hasPrefix("-"), endpoint == nil else { try reject() }
+                endpoint = argument; index += 1
+            }
+        }
+        guard host == "github.com", let endpoint else { try reject() }
+        if endpoint == "graphql" {
+            guard query != nil, method == nil || method == "POST" else { try reject() }
+        } else {
+            let path = endpoint.hasPrefix("/") ? String(endpoint.dropFirst()) : endpoint
+            guard query == nil, method == nil || method == "GET",
+                  !arguments.contains("-f"), !arguments.contains("--raw-field"),
+                  CheckSupport.matches(path, #"^(?:repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/actions/permissions(?:/selected-actions)?)?|advisories/GHSA-[A-Za-z0-9-]+)$"#),
+                  !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { try reject() }
+        }
+    }
+
+    static func sanitize(_ data: Data, partial: Bool) throws -> Data {
+        guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              !partial || object["data"] is [String: Any] else { throw InspectionError.blocked(failure) }
+        if let errors = object["errors"] {
+            guard let errors = errors as? [Any] else { throw InspectionError.blocked(failure) }
+            object = ["data": object["data"] ?? NSNull(),
+                      "errors": errors.isEmpty ? [] : [["message": "GitHub request failed; provider details withheld."]]]
+        }
+        let result = try JSONSerialization.data(withJSONObject: object, options: .withoutEscapingSlashes)
+        guard result.count < 2_097_152 else { throw InspectionError.blocked(failure) }
+        return result
+    }
+}
+
+/// GUI launches often have a minimal PATH. Existing operator login remains outside explicit Vault mode.
 enum GitHubCLI {
     static func executable() throws -> URL {
         let directories = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
@@ -194,18 +290,23 @@ enum GitHubCLI {
     }
     static func run(_ arguments: [String], executable configured: URL? = nil, timeout: TimeInterval = 15,
                     allowPartialOutput: Bool = false, standardInput: FileHandle? = nil,
-                    environment suppliedEnvironment: [String: String]? = nil) throws -> Data {
+                    environment suppliedEnvironment: [String: String]? = nil,
+                    githubAuthentication: Bool? = nil) throws -> Data {
         let process = Process()
-        process.executableURL = try configured ?? executable()
         process.arguments = arguments
         // Do not let the selected repository's gh configuration or hooks affect inspection.
         process.currentDirectoryURL = FileManager.default.temporaryDirectory
         var environment = suppliedEnvironment ?? ProcessInfo.processInfo.environment
+        let nativeEnvironment = try (githubAuthentication ?? (configured == nil))
+            ? GitHubVault.environment(environment, arguments: arguments) : nil
+        if let nativeEnvironment { environment = nativeEnvironment }
+        process.executableURL = try configured ?? executable()
         environment["GH_PROMPT_DISABLED"] = "1"
         environment["GH_PAGER"] = "cat"
         environment["GH_DEBUG"] = nil
         process.environment = environment
         if let standardInput { process.standardInput = standardInput }
+        else if nativeEnvironment != nil { process.standardInput = FileHandle.nullDevice }
         let output = Pipe(), errors = Pipe()
         process.standardOutput = output; process.standardError = errors
         try process.run()
@@ -231,11 +332,12 @@ enum GitHubCLI {
         process.waitUntilExit(); group.wait(); timer.cancel()
         if state.timedOut { throw InspectionError.blocked("GitHub CI inspection timed out. Try refreshing again.") }
         guard process.terminationStatus == 0 || (allowPartialOutput && !data.isEmpty) else {
+            if nativeEnvironment != nil { throw InspectionError.blocked(GitHubVault.failure) }
             let message = String(decoding: state.error.prefix(2048), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             throw InspectionError.blocked("GitHub CI inspection failed. Check gh authentication, repository access, and API limits. \(message)")
         }
         guard data.count < 2_097_152 else { throw InspectionError.blocked("GitHub CI response exceeded the inspection limit.") }
-        return data
+        return try nativeEnvironment == nil ? data : GitHubVault.sanitize(data, partial: process.terminationStatus != 0)
     }
     private static func drain(_ handle: FileHandle) -> Data {
         var data = Data()

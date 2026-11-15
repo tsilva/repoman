@@ -37,9 +37,18 @@ enum RepositoryDependencyChecks {
             }
             return String(name)
         }
+        let managers = [("pnpm", ["pnpm-lock.yaml"]), ("yarn", ["yarn.lock"]), ("bun", ["bun.lock", "bun.lockb"]), ("npm", ["package-lock.json", "npm-shrinkwrap.json"])]
+        // A local lock identifies an independent installation before ancestor policy.
+        let localPrefix = ancestors(path)[0]
+        for (name, locks) in managers {
+            for lock in locks where try context.exists(localPrefix + lock) { return name }
+        }
+        // Module-only nested manifests retain the repository's manager default.
         if path != "package.json", try context.exists("package.json") { return try manager(context, "package.json") }
-        for (name, locks) in [("pnpm", ["pnpm-lock.yaml"]), ("yarn", ["yarn.lock"]), ("bun", ["bun.lock", "bun.lockb"]), ("npm", ["package-lock.json", "npm-shrinkwrap.json"])] {
-            for prefix in ancestors(path) { for lock in locks where try context.exists(prefix + lock) { return name } }
+        for prefix in ancestors(path).dropFirst() {
+            for (name, locks) in managers {
+                for lock in locks where try context.exists(prefix + lock) { return name }
+            }
         }
         return "npm"
     }
@@ -115,7 +124,8 @@ enum RepositoryDependencyChecks {
                         for command in step.commands {
                             for installed in ["npm", "pnpm", "yarn", "bun"] where installed != name {
                                 if CheckSupport.matches(command, "^" + installed + #"\s+(?:ci|install)(?:\s|$)"#),
-                                   !CheckSupport.matches(command, #"(?:--global|\s-g\b)"#) {
+                                   !(simpleToolInstall(command) && CheckSupport.matches(command, #"(?:--global|\s-g\b)"#)),
+                                   !installsTemporaryTool(command) {
                                     reasons.append("\(workflow) installs with \(installed), while the project uses \(name).")
                                 }
                             }
@@ -126,6 +136,24 @@ enum RepositoryDependencyChecks {
             if !reasons.isEmpty { findings.append(CheckSupport.finding(context, "dependencies.manager", path, "Package-manager mismatch", Array(Set(reasons)).sorted().joined(separator: "\n"), .setup, "shippingbox")) }
         }
         return findings
+    }
+    private static func simpleToolInstall(_ command: String) -> Bool {
+        // Substitutions can execute a root install before the outer tool command.
+        !CheckSupport.matches(command, #"[;&|\r\n`()<>\\]"#)
+    }
+    private static func installsTemporaryTool(_ command: String) -> Bool {
+        // Recognize only one simple install into the runner's temporary directory.
+        // Compound commands, literal single quotes and traversal cannot hide a root install.
+        guard simpleToolInstall(command) else { return false }
+        let arguments = CheckSupport.captures(command, #"(?:^|\s)--prefix(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s]+))"#)
+        guard arguments.count == 1, arguments[0][2].isEmpty else { return false }
+        let value = arguments[0][1].isEmpty ? arguments[0][3] : arguments[0][1]
+        for prefix in ["$RUNNER_TEMP/", "${RUNNER_TEMP}/"] where value.hasPrefix(prefix) {
+            let relative = String(value.dropFirst(prefix.count))
+            return CheckSupport.matches(relative, #"^[A-Za-z0-9_./-]+$"#) &&
+                !relative.split(separator: "/").contains("..")
+        }
+        return false
     }
     private static func lockfileFindings(_ context: RepositoryInspectionContext) throws -> [RepositoryFinding] {
         var findings: [RepositoryFinding] = []

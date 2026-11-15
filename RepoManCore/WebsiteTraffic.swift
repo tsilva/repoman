@@ -53,7 +53,8 @@ struct WebsiteTrafficSite: Identifiable, Hashable, Sendable {
             return hosts.sorted().compactMap { host in
                 let hostname = host.lowercased()
                 let query = validated.map {
-                    WebsiteTrafficQuery(reader: $0.reader, propertyId: $0.propertyId, hostname: hostname)
+                    WebsiteTrafficQuery(reader: $0.reader, propertyId: $0.propertyId, hostname: hostname,
+                                        arguments: $0.arguments)
                 }
                 let site = Self(repository: repository, hostname: hostname, query: query)
                 guard seen.insert(site.id).inserted else { return nil }
@@ -73,6 +74,7 @@ struct WebsiteTrafficQuery: Hashable, Sendable {
     let reader: String
     let propertyId: String
     let hostname: String
+    var arguments = ["--request-json", "{property}"]
     static let metricNames = ["activeUsers", "sessions", "screenPageViews", "engagedSessions"]
 
     func request(period: WebsiteTrafficPeriod, previous: Bool = false, daily: Bool = false) throws -> Data {
@@ -145,7 +147,7 @@ struct WebsiteTrafficQuery: Hashable, Sendable {
         let input = Pipe()
         try input.fileHandleForWriting.write(contentsOf: request)
         try input.fileHandleForWriting.close()
-        return try GitHubCLI.run(["--request-json", propertyId], executable: executable, timeout: 35,
+        return try GitHubCLI.run(arguments.map { $0 == "{property}" ? propertyId : $0 }, executable: executable, timeout: 35,
                                 standardInput: input.fileHandleForReading,
                                 environment: ["HOME": NSHomeDirectory(), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
     }

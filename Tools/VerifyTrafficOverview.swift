@@ -18,6 +18,12 @@ struct VerifyTrafficOverview: App {
         WindowGroup("RepoMan traffic verification") {
             ContentView(initialTraffic: !CommandLine.arguments.contains("--repositories")).environmentObject(store)
                 .frame(minWidth: 1180, minHeight: 720).preferredColorScheme(.dark)
+                .onAppear {
+                    store.start()
+                    if let repository = store.repositories.first(where: { $0.name == "modelarchviz" }) {
+                        store.select(repository)
+                    }
+                }
         }
         .defaultSize(width: 1586, height: 990)
         .windowStyle(.hiddenTitleBar).windowToolbarStyle(.unified)
@@ -104,6 +110,27 @@ private final class TrafficVerifier: NSObject, NSApplicationDelegate {
     }
 
     private func verifyStates() async throws {
+        let scoped = WebsiteTrafficStore(scope: .repository(nil))
+        await scoped.refresh(demo: true)
+        try check(scoped.visibleSites.isEmpty && !scoped.hasReports, "Missing selection exposed portfolio traffic")
+        scoped.scope = .repository("tsilva/scummweb")
+        let selectedSessions = scoped.totals.sessions
+        try check(scoped.visibleSites.map(\.hostname) == ["scummweb.tsilva.eu"] && selectedSessions == 12560,
+                  "Selected repository did not filter rows and totals")
+        try check(scoped.previousTotals.sessions == 10064 && scoped.daily(previous: false).reduce(0, +) == selectedSessions,
+                  "Selected repository did not filter comparison totals and chart")
+        scoped.scope = .repository("tsilva/modelarchviz")
+        try check(scoped.visibleSites.count == 1 && scoped.totals.sessions == 5410,
+                  "Changing repository did not update traffic")
+        scoped.scope = .repository("tsilva/unconfigured")
+        try check(scoped.visibleSites.isEmpty && scoped.totals.sessions == 0 && !scoped.hasReports,
+                  "Unconfigured repository fell back to portfolio traffic")
+        scoped.scope = .all
+        try check(scoped.visibleSites.count == 8 && scoped.totals.sessions > selectedSessions,
+                  "All repositories did not restore portfolio traffic")
+        scoped.scope = .repository("tsilva/scummweb")
+        try check(scoped.totals.sessions == selectedSessions, "Scope switching lost cached traffic")
+
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("repoman-traffic-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }

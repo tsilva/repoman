@@ -85,23 +85,29 @@ public struct RepositoryInspectionContext: Sendable {
         try atPath(relativePath) { try files.read(checkedURL(relativePath), maximumBytes: 8_388_608) }
     }
     func readBrandingFile(_ relativePath: String, maximumBytes: Int) throws -> Data {
+        try readRegularFile(relativePath, maximumBytes: maximumBytes, allowEmpty: false)
+    }
+    func readSkillFile(_ relativePath: String, maximumBytes: Int) throws -> Data {
+        try readRegularFile(relativePath, maximumBytes: maximumBytes, allowEmpty: true)
+    }
+    private func readRegularFile(_ relativePath: String, maximumBytes: Int, allowEmpty: Bool) throws -> Data {
         try atPath(relativePath) {
             let root = snapshot.url.standardizedFileURL.resolvingSymlinksInPath()
             let url = try checkedURL(relativePath)
             guard url == root.appendingPathComponent(relativePath).standardizedFileURL else {
-                throw InspectionError.blocked("Branding files must not use symbolic links.")
+                throw InspectionError.blocked("Inspected binary files must not use symbolic links.")
             }
             let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-            guard descriptor >= 0 else { throw InspectionError.blocked("Branding file could not be opened.") }
+            guard descriptor >= 0 else { throw InspectionError.blocked("Inspected binary file could not be opened.") }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             defer { try? handle.close() }
             var info = stat()
             guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-                  info.st_size > 0, info.st_size <= maximumBytes else {
-                throw InspectionError.blocked("Expected a nonempty regular branding file within the size limit.")
+                  (allowEmpty || info.st_size > 0), info.st_size <= maximumBytes else {
+                throw InspectionError.blocked("Expected a regular binary file within the size limit.")
             }
             let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
-            guard data.count == info.st_size else { throw InspectionError.blocked("Branding file changed during inspection.") }
+            guard data.count == info.st_size else { throw InspectionError.blocked("Binary file changed during inspection.") }
             return data
         }
     }

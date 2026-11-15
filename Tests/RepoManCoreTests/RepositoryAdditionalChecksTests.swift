@@ -43,6 +43,44 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         XCTAssertFalse(finding.evidence.contains("other-project"))
         XCTAssertTrue(report.unavailableChecks.isEmpty)
     }
+    func testManagerMismatchDistinguishesTemporaryToolsFromProjectInstalls() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        for command in [#"npm install --prefix "$RUNNER_TEMP/vercel-cli" --no-save vercel@1.0.0"#,
+                        #"npm install --prefix="${RUNNER_TEMP}/tools" --ignore-scripts tool@1.0.0"#] {
+            try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: " + command)
+            let report = try await inspect("dependencies.manager")
+            XCTAssertTrue(report.findings().isEmpty)
+        }
+        for command in ["npm ci", "npm install --prefix .", #"npm install --prefix '$RUNNER_TEMP/tools' tool"#,
+                        #"npm install --prefix "$RUNNER_TEMP/../project" tool"#,
+                        #"npm install --prefix "$RUNNER_TEMP/tools" tool && npm ci"#] {
+            try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: " + command)
+            let report = try await inspect("dependencies.manager")
+            XCTAssertFalse(report.findings().isEmpty)
+        }
+    }
+
+    func testToolInstallExceptionsCannotHideCommandSubstitution() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        // Workflow text is inspected only; none of these installation commands execute.
+        for command in [#"npm install --prefix "$RUNNER_TEMP/tools" "$(npm ci)""#,
+                        #"npm install --prefix="${RUNNER_TEMP}/tools" --registry "$(npm ci)" vercel@1.0.0"#,
+                        #"npm install --prefix "$RUNNER_TEMP/tools" <(npm ci)"#,
+                        #"npm install --prefix "$RUNNER_TEMP/tools" "`npm ci`""#,
+                        #"npm install --global tool "$(npm ci)""#] {
+            try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: " + command)
+            let report = try await inspect("dependencies.manager")
+            XCTAssertFalse(report.findings().isEmpty, command)
+        }
+        for command in [#"npm install --prefix "$RUNNER_TEMP/tools" --no-save --ignore-scripts vercel@1.0.0"#,
+                        #"npm install --prefix="${RUNNER_TEMP}/tools" --ignore-scripts tool@1.0.0"#,
+                        "npm install --global pnpm@10.33.0"] {
+            try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: " + command)
+            let report = try await inspect("dependencies.manager")
+            XCTAssertTrue(report.findings().isEmpty, command)
+        }
+    }
+
     func testLockfileMustBeTrackedAndResolutionIsVerified() async throws {
         try write("pyproject.toml", "[project]\nname = 'example'")
         let catalog = self.catalog("dependencies.lockfile")
@@ -67,6 +105,63 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         let observed2 = try await inspect("dependencies.manager").findings().isEmpty
         XCTAssertTrue(observed2)
     }
+    func testIndependentNestedNPMProjectDoesNotInheritRootPNPMManager() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        try write("pnpm-lock.yaml", "lockfileVersion: '9.0'")
+        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("web/package.json", #"{"name":"web"}"#)
+        try write("web/package-lock.json", "{}")
+        try write("web/.npmrc", "min-release-age=7\nignore-scripts=true")
+        try git(["add", "."])
+        let safeguards = try await inspect("dependencies.safeguards")
+        XCTAssertEqual(safeguards.findings().map(\.subject), ["package.json"])
+        XCTAssertTrue(safeguards.unavailableChecks.isEmpty)
+        let locks = try await inspect("dependencies.lockfile")
+        XCTAssertTrue(locks.findings().isEmpty)
+    }
+
+    func testIndependentNestedNPMProjectStillReportsMissingSafeguards() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("web/package.json", #"{"name":"web"}"#)
+        try write("web/package-lock.json", "{}")
+        try git(["add", "."])
+        let report = try await inspect("dependencies.safeguards")
+        XCTAssertEqual(report.findings().map(\.subject), ["web/package.json"])
+        XCTAssertTrue(report.findings().first?.evidence.contains("npm .npmrc lacks min-release-age") == true)
+    }
+
+    func testDeclaredWorkspaceInheritsManagerButIndependentLockDoesNot() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        try write("pnpm-lock.yaml", "lockfileVersion: '9.0'")
+        try write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - '!packages/standalone'\nminimumReleaseAge: 10080\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("packages/client/package.json", #"{"name":"client"}"#)
+        try git(["add", "."])
+        let workspace = try await inspect("dependencies.safeguards")
+        XCTAssertTrue(workspace.findings().isEmpty)
+        let locks = try await inspect("dependencies.lockfile")
+        XCTAssertTrue(locks.findings().isEmpty)
+        try write("packages/standalone/package.json", #"{"name":"standalone"}"#)
+        try write("packages/standalone/package-lock.json", "{}")
+        try git(["add", "."])
+        let independent = try await inspect("dependencies.safeguards")
+        XCTAssertEqual(independent.findings().map(\.subject), ["packages/standalone/package.json"])
+        XCTAssertTrue(independent.findings().first?.evidence.contains("npm .npmrc lacks min-release-age") == true)
+    }
+
+    func testNestedModuleManifestWithoutInstallEvidenceKeepsRootManager() async throws {
+        try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("test/fixtures/backend/package.json", #"{"name":"fixture","type":"module"}"#)
+        try git(["add", "."])
+        let report = try await inspect("dependencies.safeguards")
+        XCTAssertTrue(report.findings().isEmpty)
+        XCTAssertTrue(report.unavailableChecks.isEmpty)
+    }
+
     func testUVTomlSupersedesProjectSettingsAndAcceptsOlderCutoff() async throws {
         try write("pyproject.toml", "[tool.uv]\nexclude-newer = '1 day'\nconstraint-dependencies = ['mistralai!=2.4.6', 'guardrails-ai!=0.10.1']")
         try write("uv.toml", """
@@ -268,6 +363,35 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         try workflow("ci.yml", "on: push\njobs:\n  tests:\n    steps:\n      - run: npm test || true")
         let observed10 = try await inspect("ci.suppressedFailures").findings().isEmpty
         XCTAssertFalse(observed10)
+    }
+    func testValidationStatusWrapperRemainsUnknownAndRetainsKnownSuppression() async throws {
+        try workflow("ci.yml", """
+        on: push
+        jobs:
+          tests:
+            steps:
+              - run: |
+                  set +e
+                  uv run pytest | tee pytest.log
+                  status=${PIPESTATUS[0]}
+                  if [ "${status}" -ne 0 ]; then
+                    exit "${status}"
+                  fi
+        """)
+        let wrapper = try await inspect("ci.suppressedFailures")
+        XCTAssertTrue(wrapper.findings().isEmpty)
+        XCTAssertEqual(wrapper.status(for: "ci.suppressedFailures"), .incomplete)
+        try workflow("optional.yml", "on: push\njobs:\n  tests:\n    steps:\n      - run: npm test || true")
+        let partial = try await inspect("ci.suppressedFailures")
+        XCTAssertEqual(partial.status(for: "ci.suppressedFailures"), .incomplete)
+        XCTAssertEqual(partial.findings().count, 1)
+        XCTAssertEqual(partial.findings().first?.subject, ".github/workflows/optional.yml")
+    }
+    func testUnprovenSetErrexitDisabledDoesNotClaimVerifiedSuppression() async throws {
+        try workflow("ci.yml", "on: push\njobs:\n  tests:\n    steps:\n      - run: |\n          set +e\n          npm test\n          echo done")
+        let report = try await inspect("ci.suppressedFailures")
+        XCTAssertTrue(report.findings().isEmpty)
+        XCTAssertEqual(report.status(for: "ci.suppressedFailures"), .incomplete)
     }
     func testUnsupportedWorkflowCannotVerifyEarlierFindingAsResolved() async throws {
         try workflow("ci.yml", "on: push\njobs:\n  tests:\n    steps:\n      - uses: actions/checkout@v4")

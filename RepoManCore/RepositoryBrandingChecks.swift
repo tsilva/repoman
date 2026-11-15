@@ -12,7 +12,7 @@ enum RepositoryBrandingChecks {
         case web, apple, android, desktop
     }
 
-    private enum Role: String, CaseIterable, Decodable {
+    private enum Role: String, CaseIterable {
         case readmeLogo = "readme-logo"
         case favicon
         case socialPreview = "social-preview"
@@ -36,12 +36,21 @@ enum RepositoryBrandingChecks {
             let path: String
             let sha256: String
             let model: String?
-            let generatedAt: Date?
+            let generatedAt: String?
+            var exactGenerationDate: Date? {
+                guard let value = generatedAt,
+                      CheckSupport.matches(value, #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"#) else { return nil }
+                let formatter = ISO8601DateFormatter()
+                formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let date = formatter.date(from: value) { return date }
+                formatter.formatOptions = [.withInternetDateTime]
+                return formatter.date(from: value)
+            }
             let evidence: String?
         }
 
         struct Export: Decodable {
-            let role: Role
+            let role: String
             let path: String
             let sha256: String
             let source: String
@@ -51,6 +60,8 @@ enum RepositoryBrandingChecks {
         let profiles: Set<Profile>
         let sources: [Source]
         let exports: [Export]
+        let additionalExports: [Export]?
+        var allExports: [Export] { exports + (additionalExports ?? []) }
     }
 
     static func checks() -> [RepositoryCheck] {
@@ -82,19 +93,28 @@ enum RepositoryBrandingChecks {
     private static func readRecord(_ context: RepositoryInspectionContext) throws -> Record? {
         guard try context.isTracked(recordPath), try context.exists(recordPath) else { return nil }
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
         let data = try context.readBrandingFile(recordPath, maximumBytes: 65_536)
         guard let record = try? decoder.decode(Record.self, from: data), record.version == 1,
-              record.sources.count <= 16, record.exports.count <= 32,
+              record.sources.count <= 16, record.allExports.count <= 32,
               Set(record.sources.map(\.path)).count == record.sources.count,
-              Set(record.exports.map(\.role)).count == record.exports.count,
-              Set(record.exports.map(\.path)).count == record.exports.count,
+              Set(record.allExports.map(\.path)).count == record.allExports.count,
               record.sources.allSatisfy({ validPath($0.path) && validDigest($0.sha256) }),
-              record.exports.allSatisfy({ validPath($0.path) && validDigest($0.sha256) }),
-              Set(record.sources.map(\.path)).isDisjoint(with: record.exports.map(\.path)) else {
+              record.allExports.allSatisfy({ supportedExportRole($0.role) && validPath($0.path) && validPath($0.source) && validDigest($0.sha256) }),
+              Set(record.sources.map(\.path)).isDisjoint(with: record.allExports.map(\.path)) else {
             throw InspectionError.blocked("Invalid branding provenance record at " + recordPath + ". Expected version 1, unique source and export paths, and SHA-256 digests.")
         }
         return record
+    }
+
+    /// Auxiliary platform variants retain fingerprints without satisfying an unrelated profile.
+    private static func requiredRole(_ role: String) -> Role? {
+        if role == "macos-app-icon" { return .appleIcon }
+        if role == "favicon-svg" { return .favicon }
+        return Role(rawValue: role)
+    }
+    private static func supportedExportRole(_ role: String) -> Bool {
+        requiredRole(role) != nil || ["logo", "icon", "brand-logo", "brand-icon", "app-icon", "apple-touch-icon",
+                                    "install-icon", "maskable-install-icon", "web-manifest"].contains(role)
     }
 
     private static func validPath(_ path: String) -> Bool {
@@ -213,14 +233,15 @@ enum RepositoryBrandingChecks {
         let roles = requiredRoles(paths, record: record, context: context, reasons: &reasons)
         for role in roles {
             do {
-                let declared = record?.exports.first(where: { $0.role == role })?.path
+                let declarations = record?.allExports.filter { requiredRole($0.role) == role }.map(\.path) ?? []
+                let declared = role == .readmeLogo ? declarations.first(where: { $0 != "logo.png" }) ?? declarations.first : declarations.first
                 if role == .readmeLogo {
                     if let issue = try readmeLogoFinding(context, paths: paths, declared: declared) {
                         findings.append(issue)
                     }
                     continue
                 }
-                let options = declared.map { [$0] } ?? candidates(role, paths: paths)
+                let options = declarations.isEmpty ? candidates(role, paths: paths) : declarations
                 var found = false
                 for path in options.prefix(32) {
                     guard try context.isTracked(path), try context.exists(path) else { continue }
@@ -389,24 +410,22 @@ enum RepositoryBrandingChecks {
             } catch { unknown.append(error.localizedDescription) }
         }
 
-        for role in roles where !record.exports.contains(where: { $0.role == role }) {
+        for role in roles where !record.allExports.contains(where: { requiredRole($0.role) == role }) {
             unknown.append(role.rawValue + ": No export lineage recorded.")
         }
-        var usedSources = Set<String>()
-        for export in record.exports {
+        for export in record.allExports {
             verify(export.path, expected: export.sha256)
-            guard let source = sources[export.source] else {
+            guard sources[export.source] != nil else {
                 findings.append(finding(context, provenanceID, export.path, "Branding source is undeclared",
                                         "The export must reference a source in the same provenance record."))
                 continue
             }
-            usedSources.insert(source.path)
         }
-        for source in record.sources where usedSources.contains(source.path) {
+        for source in record.sources {
             verify(source.path, expected: source.sha256, original: true)
             guard let model = source.model, model != "gpt-image", model != "chatgpt-image-latest",
                   !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let date = source.generatedAt, date <= Date(),
+                  let date = source.exactGenerationDate, date <= Date(),
                   let evidence = source.evidence, !evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 unknown.append(source.path + ": Exact model, generation time or evidence is unavailable.")
                 continue

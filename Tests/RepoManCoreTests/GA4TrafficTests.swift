@@ -71,6 +71,42 @@ final class GA4TrafficTests: XCTestCase {
         XCTAssertThrowsError(try decode(#""rowCount":0,"dimensionHeaders":[{"name":"date"}]"#))
     }
 
+    func testReaderArgumentsSupportSharedRunnerWithoutAShellWrapper() throws {
+        let data = Data(#"{"reportReader":"/runner","reportArguments":["--profile","read","run","--","python","report.py","--request-json","{property}"],"realtimeReader":"/runner","realtimeArguments":["--profile","live","run","--","python","report.py","--request-realtime-json","{property}"],"repositories":{"owner/site":{"propertyId":"123","streamIds":["456"]}}}"#.utf8)
+        let config = try JSONDecoder().decode(GA4TrafficConfiguration.self, from: data)
+        XCTAssertEqual(try XCTUnwrap(config.query(for: "owner/site", window: .sevenDays)).arguments,
+                       ["--profile", "read", "run", "--", "python", "report.py", "--request-json", "{property}"])
+        XCTAssertEqual(try XCTUnwrap(config.query(for: "owner/site", window: .realtime)).arguments.last, "{property}")
+        let overviewConfig = GA4TrafficConfiguration(reportReader: "/runner", realtimeReader: nil,
+            reportArguments: ["--profile", "read", "run", "--", "python", "report.py", "--request-json", "{property}"],
+            repositories: ["owner/site": .init(propertyId: "123", hostnames: ["site.example"], streamIds: nil)])
+        XCTAssertEqual(try XCTUnwrap(WebsiteTrafficSite.sites(in: overviewConfig).first?.query).arguments,
+                       overviewConfig.reportArguments)
+        for invalid in [[], ["--request-json"], ["{property}", "{property}"], ["prefix-{property}"], ["{property}", "bad\nargument"]] {
+            let invalidConfig = GA4TrafficConfiguration(reportReader: "/runner", realtimeReader: nil,
+                reportArguments: invalid, repositories: ["owner/site": .init(propertyId: "123", hostnames: nil, streamIds: nil)])
+            XCTAssertNil(invalidConfig.query(for: "owner/site", window: .sevenDays))
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("runner")
+        try #"""
+        #!/bin/sh
+        set -eu
+        test "$#" = 3
+        test "$1" = 'reviewed scope'
+        test "$2" = --request-realtime-json
+        test "$3" = 123
+        cat >/dev/null
+        printf '%s' '{"metricHeaders":[{"name":"activeUsers"}],"rowCount":0}'
+        """#.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let query = GA4TrafficQuery(reader: executable.path, propertyId: "123", window: .realtime,
+            filterValues: ["456"], arguments: ["reviewed scope", "--request-realtime-json", "{property}"])
+        XCTAssertEqual(try query.load(), 0)
+    }
+
     func testPortugalIsExcludedForScopedAndPropertyWideReportsInBothWindows() throws {
         for window in GA4TrafficWindow.allCases {
             for values in [[], ["456"]] {

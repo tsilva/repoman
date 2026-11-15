@@ -419,9 +419,9 @@ enum RepositoryLockfileChecks {
         var canonical: String {
             switch self {
             case let .comparison(left, op, right):
-                // uv serializes minor-version upper bounds with python_full_version.
+                // uv serializes minor-version boundaries with python_full_version.
                 // Do not conflate equality or patch-level bounds: those have different meanings.
-                let normalized = left == "v:python_version" && op == "<" && CheckSupport.matches(right, #"^s:[0-9]+\.[0-9]+$"#)
+                let normalized = left == "v:python_version" && ["<", ">="].contains(op) && CheckSupport.matches(right, #"^s:[0-9]+\.[0-9]+$"#)
                     ? "v:python_full_version" : left
                 return "\(normalized.utf8.count):\(normalized)\(op)\(right.utf8.count):\(right)"
             case .all(let nodes):

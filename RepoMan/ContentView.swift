@@ -34,7 +34,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var search = ""
     @State private var showsRepositoryChanges = false
-    @StateObject private var websiteTraffic = WebsiteTrafficStore()
+    @StateObject private var websiteTraffic = WebsiteTrafficStore(scope: .repository(nil))
     @StateObject private var inboxes = RepositoryInboxStore()
     @State private var overview: RepositoryOverview = ProcessInfo.processInfo.arguments.contains("--inboxes") ? .inboxes
         : (ProcessInfo.processInfo.arguments.contains("--traffic") ? .traffic : .repositories)
@@ -118,7 +118,13 @@ struct ContentView: View {
         .focusedSceneValue(\.websiteTrafficRefresh, showsTraffic ? {
             Task { await websiteTraffic.refresh(demo: store.isDemo, force: true) }
         } : nil)
-        .onAppear { store.start() }
+        .onAppear { store.start(); selectRepositoryTraffic() }
+        .onChange(of: overview) { _, mode in
+            if mode == .traffic { selectRepositoryTraffic() }
+        }
+        .onChange(of: store.selectedRepository) { _, _ in
+            if websiteTraffic.scope != .all { selectRepositoryTraffic() }
+        }
         .onChange(of: store.repositories.map(\.id)) { _, ids in
             if let selected = inboxes.repositoryID, !ids.contains(selected) { inboxes.repositoryID = nil }
         }
@@ -126,6 +132,10 @@ struct ContentView: View {
                                                      set: { if !$0 { updater.errorMessage = nil } })) {
             Button("OK", role: .cancel) { updater.errorMessage = nil }
         } message: { Text(updater.errorMessage ?? "") }
+    }
+
+    private func selectRepositoryTraffic() {
+        websiteTraffic.scope = .repository(GA4TrafficConfiguration.repositoryKey(for: store.selectedRepository?.remoteURL))
     }
 
     private func trafficNavigationBar(sidebarWidth: CGFloat) -> some View {
@@ -467,20 +477,23 @@ struct ContentView: View {
                     .padding(.bottom, 8)
             }
 
-            if overview == .inboxes {
-                Button { inboxes.repositoryID = nil } label: {
+            if overview == .inboxes || showsTraffic {
+                Button {
+                    if showsTraffic { websiteTraffic.scope = .all }
+                    else { inboxes.repositoryID = nil }
+                } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "tray.full")
                         Text("All repositories").fontWeight(.medium)
                         Spacer()
                     }
                     .padding(.horizontal, 14).frame(height: 36)
-                    .background(inboxes.repositoryID == nil ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    .background((showsTraffic ? websiteTraffic.scope == .all : inboxes.repositoryID == nil) ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.primary)
                 .padding(.horizontal, 14).padding(.bottom, 6)
-                .accessibilityIdentifier("inbox-all-repositories")
+                .accessibilityIdentifier(showsTraffic ? "traffic-all-repositories" : "inbox-all-repositories")
             }
 
             repositoryList
@@ -547,10 +560,11 @@ struct ContentView: View {
                                       checkProgress: store.repositoryCheckProgress[$0.id], githubCounts: store.counts(for: $0),
                                       inboxStatus: inboxStatuses == nil ? nil : (inboxStatuses?[$0.id] ?? .loading))
                 },
-                selectedPath: overview == .inboxes ? inboxes.repositoryID : store.selectedPath,
+                selectedPath: overview == .inboxes ? inboxes.repositoryID : (showsTraffic && websiteTraffic.scope == .all ? nil : store.selectedPath),
                 statusCounts: { store.issueStatusCounts(in: $0) },
                 onSelect: {
                     if overview == .inboxes { inboxes.repositoryID = $0.id }
+                    else if showsTraffic { store.select($0); selectRepositoryTraffic() }
                     else { store.select($0); overview = .repositories }
                 }
             )

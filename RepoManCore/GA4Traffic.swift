@@ -10,7 +10,18 @@ enum GA4TrafficWindow: String, CaseIterable, Hashable, Sendable {
 struct GA4TrafficConfiguration: Decodable, Sendable {
     let reportReader: String
     let realtimeReader: String?
+    let reportArguments: [String]?
+    let realtimeArguments: [String]?
     let repositories: [String: Binding]
+
+    init(reportReader: String, realtimeReader: String?, reportArguments: [String]? = nil,
+         realtimeArguments: [String]? = nil, repositories: [String: Binding]) {
+        self.reportReader = reportReader
+        self.realtimeReader = realtimeReader
+        self.reportArguments = reportArguments
+        self.realtimeArguments = realtimeArguments
+        self.repositories = repositories
+    }
 
     struct Binding: Decodable, Sendable {
         let propertyId: String
@@ -49,17 +60,27 @@ struct GA4TrafficConfiguration: Decodable, Sendable {
             let hosts = binding.hostnames ?? []
             guard binding.hostnames?.isEmpty != true, hosts.count <= 12,
                   hosts.allSatisfy({ $0.utf8.count <= 253 && $0.range(of: #"^[a-zA-Z0-9]+([a-zA-Z0-9.-]*[a-zA-Z0-9])?$"#, options: .regularExpression) != nil }) else { return nil }
+            guard let arguments = Self.readerArguments(reportArguments) else { return nil }
             return GA4TrafficQuery(reader: reportReader, propertyId: binding.propertyId, window: window,
-                                   filterValues: Set(hosts.map { $0.lowercased() }).sorted())
+                                   filterValues: Set(hosts.map { $0.lowercased() }).sorted(), arguments: arguments)
         case .realtime:
             let streams = binding.streamIds ?? []
             guard let realtimeReader, binding.streamIds?.isEmpty != true,
                   binding.hostnames == nil || !streams.isEmpty,
                   streams.count <= 16,
                   streams.allSatisfy({ $0.range(of: #"^[1-9][0-9]{0,19}$"#, options: .regularExpression) != nil }) else { return nil }
+            guard let arguments = Self.readerArguments(realtimeArguments) else { return nil }
             return GA4TrafficQuery(reader: realtimeReader, propertyId: binding.propertyId, window: window,
-                                   filterValues: Set(streams).sorted())
+                                   filterValues: Set(streams).sorted(), arguments: arguments)
         }
+    }
+
+    private static func readerArguments(_ value: [String]?) -> [String]? {
+        let arguments = value ?? ["--request-json", "{property}"]
+        guard arguments.count <= 64, arguments.filter({ $0 == "{property}" }).count == 1,
+              arguments.allSatisfy({ $0.utf8.count <= 4096 && !$0.contains("\0") && !$0.contains("\n") &&
+                  ($0 == "{property}" || (!$0.contains("{") && !$0.contains("}"))) }) else { return nil }
+        return arguments
     }
 }
 
@@ -93,6 +114,7 @@ struct GA4TrafficQuery: Hashable, Sendable {
     let propertyId: String
     let window: GA4TrafficWindow
     let filterValues: [String]
+    var arguments = ["--request-json", "{property}"]
 
     func request() throws -> Data {
         var report: [String: Any] = ["metrics": [["name": "activeUsers"]], "limit": 1]
@@ -119,7 +141,7 @@ struct GA4TrafficQuery: Hashable, Sendable {
         let input = Pipe()
         try input.fileHandleForWriting.write(contentsOf: request)
         try input.fileHandleForWriting.close()
-        let output = try GitHubCLI.run(["--request-json", propertyId], executable: executable, timeout: 35,
+        let output = try GitHubCLI.run(arguments.map { $0 == "{property}" ? propertyId : $0 }, executable: executable, timeout: 35,
                                        standardInput: input.fileHandleForReading,
                                        environment: ["HOME": NSHomeDirectory(), "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"])
         return try Self.decode(output)

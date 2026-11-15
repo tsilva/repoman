@@ -27,6 +27,30 @@ final class RepositoryUVExtraMarkerTests: XCTestCase {
             XCTAssertTrue(report.unavailableChecks.isEmpty, "\(marker): \(report.unavailableChecks)")
         }
     }
+    func testMinorVersionLowerBoundsMatchUVButChangedBoundsRemainDrift() async throws {
+        try fixture(requirement: "tomli>=2.2.0; python_version >= '3.11'",
+                    marker: "python_full_version >= '3.11' and extra == 'dev'")
+        let matching = try await inspect()
+        XCTAssertTrue(matching.findings().isEmpty)
+        XCTAssertTrue(matching.unavailableChecks.isEmpty)
+        for marker in ["python_full_version >= '3.12' and extra == 'dev'",
+                       "python_full_version >= '3.11.1' and extra == 'dev'",
+                       "python_full_version == '3.11' and extra == 'dev'"] {
+            try fixture(requirement: "tomli>=2.2.0; python_version >= '3.11'", marker: marker)
+            let changed = try await inspect()
+            XCTAssertEqual(changed.findings().count, 1, marker)
+            XCTAssertTrue(changed.unavailableChecks.isEmpty)
+        }
+    }
+
+    func testDependencyGroupMinorVersionLowerBoundsMatchUV() async throws {
+        try write("pyproject.toml", "[project]\nname='app'\n[dependency-groups]\ndev=[\"tomli>=2.2.0; python_version >= '3.11'\"]\n")
+        try write("uv.lock", "version=1\n[[package]]\nname='app'\nsource={virtual='.'}\n[package.metadata.requires-dev]\ndev=[{name='tomli',specifier='>=2.2.0',marker=\"python_full_version >= '3.11'\"}]\n")
+        let report = try await inspect()
+        XCTAssertTrue(report.findings().isEmpty)
+        XCTAssertTrue(report.unavailableChecks.isEmpty)
+    }
+
     func testConjoinedEnvironmentTermsKeepTheirMeaning() async throws {
         try fixture(requirement: "tomli>=2.2.0; python_version < '3.11' and sys_platform == 'linux'",
                     marker: "(sys_platform == 'linux' and extra == 'dev') and python_full_version < '3.11'")
