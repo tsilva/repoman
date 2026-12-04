@@ -1,12 +1,12 @@
 import Foundation
 
 /// Production sites declared in the repository's root RepoMan manifest.
-/// Metadata declares tsilva.eu hosts. Vercel inventory can supply production aliases.
+/// The effective website policy scopes declared and discovered hosts.
 enum WebsiteDomains {
     static let manifest = RepoManManifest.legacyPath
 
     struct TelemetryPolicy {
-        enum Expectation: String { case required, optional, disabled }
+        enum Expectation: String, Decodable, Sendable { case required, optional, disabled }
         var expectation: Expectation = .required
         var path = "/"
         var exceptionReason: String?
@@ -31,14 +31,16 @@ enum WebsiteDomains {
         return id
     }
 
-    static func inventory(_ context: RepositoryInspectionContext) throws -> [String: [String: TelemetryPolicy]] {
+    static func inventory(_ context: RepositoryInspectionContext,
+                          policy explicitPolicy: RepositoryCheckPolicy.WebsitePolicy? = nil) throws -> [String: [String: TelemetryPolicy]] {
+        let policy = try explicitPolicy ?? RepositoryCheckPolicy.load(context).websitePolicy
         if let raw = try RepoManManifest.object(context)["websites"] {
-            return try jsonInventory(raw)
+            return try jsonInventory(raw, policy: policy)
         }
         if try context.exists(manifest) {
             let config = try context.yaml(manifest)
             if config.values["websites"] != nil || config.values.keys.contains(where: { $0.hasPrefix("websites.") }) {
-                return try manifestInventory(config)
+                return try manifestInventory(config, policy: policy)
             }
             guard config.values["version"] == "1" else {
                 throw InspectionError.blocked("Unsupported .repoman.yaml version.")
@@ -47,10 +49,10 @@ enum WebsiteDomains {
         guard try context.exists(".repo-metadata.toml") else { return [:] }
         let config = try InspectionConfig.toml(context.readText(".repo-metadata.toml"), allSections: true)
         guard let raw = config.values["domains"] else { return [:] }
-        return Dictionary(uniqueKeysWithValues: try parse(raw).map { ($0, [:]) })
+        return Dictionary(uniqueKeysWithValues: try parse(raw, policy: policy).map { ($0, [:]) })
     }
 
-    private static func jsonInventory(_ raw: Any) throws -> [String: [String: TelemetryPolicy]] {
+    private static func jsonInventory(_ raw: Any, policy: RepositoryCheckPolicy.WebsitePolicy) throws -> [String: [String: TelemetryPolicy]] {
         let invalid = InspectionError.blocked("Invalid .repoman.json website inventory or telemetry policy.")
         guard let sites = raw as? [String: [String: String]], sites.count <= 32 else { throw invalid }
         let allowed: Set<String> = ["url", "checked-on", "redirect-to", "availability", "ga4", "sentry",
@@ -58,19 +60,16 @@ enum WebsiteDomains {
             "sentry-expectation", "sentry-verification-path", "sentry-exception-reason"]
         var result: [String: [String: TelemetryPolicy]] = [:]
         for (domain, fields) in sites {
-            guard valid(domain), Set(fields.keys).isSubset(of: allowed),
+            guard policy.permitsDomain(domain), Set(fields.keys).isSubset(of: allowed),
                   fields["url"] == "https://\(domain)" || fields["url"] == "https://\(domain)/" else { throw invalid }
             var policies: [String: TelemetryPolicy] = [:]
             for service in ["ga4", "sentry"] {
                 if let status = fields[service] {
                     guard ["accepted", "observed", "tag-detected", "source-detected", "unverified"].contains(status) else { throw invalid }
                 }
-                let expectation = fields[service + "-expectation"] ?? "required"
-                let path = fields[service + "-verification-path"] ?? "/"
-                let reason = fields[service + "-exception-reason"]?.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let value = TelemetryPolicy.Expectation(rawValue: expectation), validPath(path),
-                      value == .required ? reason == nil : reason.map({ (1...240).contains($0.count) }) == true else { throw invalid }
-                policies[service] = TelemetryPolicy(expectation: value, path: path, exceptionReason: reason)
+                guard let telemetry = siteTelemetry(service, policy: policy, expectation: fields[service + "-expectation"],
+                    path: fields[service + "-verification-path"], reason: fields[service + "-exception-reason"]) else { throw invalid }
+                policies[service] = telemetry
             }
             if let date = fields["checked-on"], !CheckSupport.matches(date, #"^\d{4}-\d{2}-\d{2}$"#) { throw invalid }
             if let state = fields["availability"], !["reachable", "unavailable", "unverified"].contains(state) { throw invalid }
@@ -82,10 +81,10 @@ enum WebsiteDomains {
         return result
     }
 
-    private static func manifestInventory(_ config: InspectionConfig) throws -> [String: [String: TelemetryPolicy]] {
+    private static func manifestInventory(_ config: InspectionConfig, policy: RepositoryCheckPolicy.WebsitePolicy) throws -> [String: [String: TelemetryPolicy]] {
         let values = config.values
         func invalid() -> InspectionError {
-            .blocked("Invalid .repoman.yaml website inventory. Use version 1 and a websites mapping with one HTTPS root URL per tsilva.eu hostname.")
+            .blocked("Invalid .repoman.yaml website inventory. Use version 1 and one HTTPS root URL per permitted hostname.")
         }
         guard values["version"] == "1",
               let websites = values["websites"], websites.isEmpty || websites == "{}" else { throw invalid() }
@@ -101,7 +100,7 @@ enum WebsiteDomains {
         for domain in domains {
             let entry = prefix + domain
             let url = InspectionConfig.scalar(values[entry + urlSuffix])
-            guard valid(domain), values[entry] == "",
+            guard policy.permitsDomain(domain), values[entry] == "",
                   url == "https://\(domain)" || url == "https://\(domain)/" else { throw invalid() }
             supportedKeys.formUnion([entry, entry + urlSuffix])
             var policies: [String: TelemetryPolicy] = [:]
@@ -114,14 +113,11 @@ enum WebsiteDomains {
                 let expectationKey = key + "-expectation"
                 let pathKey = key + "-verification-path"
                 let reasonKey = key + "-exception-reason"
-                let rawExpectation = InspectionConfig.scalar(values[expectationKey]) ?? "required"
-                let path = InspectionConfig.scalar(values[pathKey]) ?? "/"
-                let reason = InspectionConfig.scalar(values[reasonKey])?.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let expectation = TelemetryPolicy.Expectation(rawValue: rawExpectation), validPath(path),
-                      expectation == .required ? reason == nil : reason.map({ (1...240).contains($0.count) }) == true else {
+                guard let telemetry = siteTelemetry(service, policy: policy, expectation: InspectionConfig.scalar(values[expectationKey]),
+                    path: InspectionConfig.scalar(values[pathKey]), reason: InspectionConfig.scalar(values[reasonKey])) else {
                     throw InspectionError.blocked("Invalid .repoman.yaml telemetry policy for \(domain) (\(service)). Use a site-relative verification path and provide a reason for optional or disabled checks.")
                 }
-                policies[service] = TelemetryPolicy(expectation: expectation, path: path, exceptionReason: reason)
+                policies[service] = telemetry
                 supportedKeys.formUnion([expectationKey, pathKey, reasonKey].filter { values[$0] != nil })
             }
             if let checked = InspectionConfig.scalar(values[entry + ".checked-on"]) {
@@ -143,15 +139,26 @@ enum WebsiteDomains {
         return inventory
     }
 
+    private static func siteTelemetry(_ service: String, policy: RepositoryCheckPolicy.WebsitePolicy,
+                                      expectation rawExpectation: String?, path rawPath: String?, reason rawReason: String?) -> TelemetryPolicy? {
+        let path = rawPath ?? "/"
+        guard validPath(path) else { return nil }
+        if rawExpectation == nil && rawReason == nil { return policy.telemetryDefault(for: service, path: path) }
+        let reason = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawExpectation, let expectation = TelemetryPolicy.Expectation(rawValue: rawExpectation),
+              expectation == .required ? reason == nil : reason.map({ (1...240).contains($0.count) }) == true else { return nil }
+        return .init(expectation: expectation, path: path, exceptionReason: reason)
+    }
+
     static func validPath(_ path: String) -> Bool {
         path.count <= 256 && CheckSupport.matches(path, #"^/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*\z"#)
             && !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
     }
 
-    static func parse(_ raw: String) throws -> [String] {
+    static func parse(_ raw: String, policy: RepositoryCheckPolicy.WebsitePolicy = .init()) throws -> [String] {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard value.hasPrefix("["), value.hasSuffix("]") else {
-            throw InspectionError.blocked(".repo-metadata.toml domains must be an array of bare tsilva.eu hostnames.")
+            throw InspectionError.blocked(".repo-metadata.toml domains must be an array of bare production hostnames.")
         }
         let body = value.dropFirst().dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
         if body.isEmpty { return [] }
@@ -161,19 +168,14 @@ enum WebsiteDomains {
         let domains = try parts.map { part -> String in
             let quoted = part.trimmingCharacters(in: .whitespacesAndNewlines)
             guard quoted.count >= 2, let quote = quoted.first, ["\"", "'"].contains(quote), quoted.last == quote else {
-                throw InspectionError.blocked("Website domains must be quoted, bare tsilva.eu hostnames.")
+                throw InspectionError.blocked("Website domains must be quoted, bare production hostnames.")
             }
             let host = String(quoted.dropFirst().dropLast()).lowercased()
-            guard valid(host) else { throw InspectionError.blocked("Website domains must be bare tsilva.eu hostnames, without schemes, paths, ports, or wildcards.") }
+            guard policy.permitsDomain(host) else { throw InspectionError.blocked("Website hostnames must be public and within the configured production domains.") }
             return host
         }
         guard Set(domains).count == domains.count else { throw InspectionError.blocked("Duplicate website domains in .repo-metadata.toml.") }
         return domains.sorted()
-    }
-
-    static func valid(_ host: String) -> Bool {
-        guard host.count <= 253, host == "tsilva.eu" || host.hasSuffix(".tsilva.eu") else { return false }
-        return host.split(separator: ".", omittingEmptySubsequences: false).allSatisfy(validLabel)
     }
 
     static func validVercelAlias(_ host: String) -> Bool {
@@ -230,7 +232,7 @@ public enum RepositoryWebsiteChecks {
     typealias Loader = @Sendable (String, String, Set<String>) async -> WebsiteProbe
 
     public static func checks() -> [RepositoryCheck] {
-        checks(load: nil, inventory: nil, searchConsole: { try await SearchConsoleSitemapInventory.read() })
+        checks(load: nil, inventory: nil, searchConsole: { try await SearchConsoleSitemapInventory.read(property: $0) })
     }
 
     static func checks(load: Loader?, inventory: WebsiteInventoryLoader?,
@@ -248,14 +250,21 @@ public enum RepositoryWebsiteChecks {
         }
         return definitions.map { id, title, symbol in
             RepositoryCheck(id: id, title: title, category: .setup, symbol: symbol, validityPeriod: 300, evaluate: { context in
-                let websiteInventory = try WebsiteDomains.inventory(context)
-                let declared = websiteInventory.keys.sorted()
-                let resolution = try await context.websites.domains(context, declared: declared, loader: inventory)
-                if resolution.cached { context.markCached(id) }
+                var policy = try RepositoryCheckPolicy.load(context)
+                let website = policy.websitePolicy
                 let submission = id == "website.sitemapSubmission"
+                let property = website.searchConsoleProperty
+                if submission && property == nil { return .notApplicable("No Search Console domain property is configured.") }
+                let websiteInventory = try WebsiteDomains.inventory(context, policy: website)
+                let declared = websiteInventory.keys.sorted()
+                let resolution = try await context.websites.domains(context, declared: declared, policy: website, loader: inventory)
+                if resolution.cached { context.markCached(id) }
                 let sitemap = id == "website.sitemap" || submission
                 let lighthouse = id == "website.lighthouseCI"
-                let domains = sitemap || lighthouse ? resolution.domains.filter(WebsiteDomains.valid) : resolution.domains
+                let propertyDomain = submission ? property.flatMap(RepositoryCheckPolicy.WebsitePolicy.propertyDomain) : nil
+                let domains = (sitemap || lighthouse ? resolution.customDomains : resolution.domains).filter { host in
+                    propertyDomain.map { RepositoryCheckPolicy.WebsitePolicy.matches(host, under: $0) } ?? true
+                }
                 guard !domains.isEmpty || resolution.reason != nil else {
                     return .notApplicable("No supported production domains found for this repository in accessible Vercel teams or root metadata.")
                 }
@@ -282,10 +291,9 @@ public enum RepositoryWebsiteChecks {
                         return .notApplicable("The GitHub repository is not public.")
                     }
                 }
-                var policy = try RepositoryCheckPolicy.load(context)
                 var findings: [RepositoryFinding] = [], incomplete = resolution.reason.map { [$0] } ?? []
                 if id == "website.domains" {
-                    for domain in domains where WebsiteDomains.valid(domain) && !declared.contains(domain) {
+                    for domain in resolution.customDomains where !declared.contains(domain) {
                         findings.append(CheckSupport.finding(context, id, domain, "Production domain missing from metadata",
                             "\(domain): Vercel assigns this production domain to this repository, but the repository website inventory does not declare it. Add it to .repoman.json. Telemetry checks include it automatically.", .setup, symbol))
                     }
@@ -298,8 +306,9 @@ public enum RepositoryWebsiteChecks {
                         if let (host, _) = results.first(where: { alias, probe in
                             probe.value.isPubliclyReachable && project.productionAliases.contains(probe.value.finalHost ?? alias)
                         }) {
-                            findings.append(CheckSupport.finding(context, id, project.id, "Public Vercel project missing a tsilva.eu domain",
-                                "\(host) serves public production traffic. Assign a production tsilva.eu domain to this Vercel project.", .setup, symbol))
+                            let requirement = website.allowedDomains.isEmpty ? "a custom domain" : "a domain under " + website.allowedDomains.joined(separator: ", ")
+                            findings.append(CheckSupport.finding(context, id, project.id, "Public Vercel project missing a production domain",
+                                "\(host) serves public production traffic. Assign \(requirement) to this Vercel project.", .setup, symbol))
                         } else {
                             incomplete.append("\(project.productionAliases.joined(separator: ", ")): Public production access could not be verified.")
                         }
@@ -314,7 +323,7 @@ public enum RepositoryWebsiteChecks {
                             paths[domain] = "/sitemap.xml"
                             continue
                         }
-                        let telemetry = websiteInventory[domain]?[service] ?? WebsiteDomains.TelemetryPolicy()
+                        let telemetry = websiteInventory[domain]?[service] ?? website.telemetryDefault(for: service)
                         if let reason = telemetry.exceptionReason {
                             policy.exceptions[id, default: [:]][domain] = "\(telemetry.expectation.rawValue.capitalized): \(reason)"
                         } else {
@@ -346,13 +355,13 @@ public enum RepositoryWebsiteChecks {
                             incomplete.append("\(target): \(reason)")
                         }
                     }
-                    if submission, let searchConsole, !verifiedSitemaps.isEmpty {
+                    if submission, let property, let searchConsole, !verifiedSitemaps.isEmpty {
                         do {
-                            let submitted = try await context.searchConsole.load(searchConsole)
+                            let submitted = try await context.searchConsole.load(property, reader: searchConsole)
                             for url in verifiedSitemaps.keys.sorted() where !submitted.contains(url) {
                                 guard let domain = verifiedSitemaps[url] else { continue }
                                 findings.append(CheckSupport.finding(context, id, domain, "Sitemap missing from Search Console",
-                                    "\(url) was not submitted under sc-domain:tsilva.eu.", .setup, symbol))
+                                    "\(url) was not submitted under \(property).", .setup, symbol))
                             }
                         } catch {
                             let failure = error as? SearchConsoleSitemapInventory.ReadError ?? .requestFailed
@@ -391,7 +400,11 @@ public enum RepositoryWebsiteChecks {
         var uncertain = false
         for path in try CheckSupport.workflowPaths(context) {
             do {
-                let evidence = try WorkflowInspection.lighthouseEvidence(context.workflowLines(path))
+                let evidence = try WorkflowInspection.lighthouseEvidence(context.workflowLines(path)) { scriptPath in
+                    guard try context.isTracked(scriptPath) else { return nil }
+                    let bytes = try context.readRegularFile(scriptPath, maximumBytes: 65_536, allowEmpty: false)
+                    return String(data: bytes, encoding: .utf8)
+                }
                 uncertain = uncertain || evidence.unresolvedTarget || (evidence.localBuild && domains.count > 1)
                 uncovered.removeAll { evidence.hosts.contains($0.subject) || (evidence.localBuild && domains.count == 1) }
                 if uncovered.isEmpty { break }
@@ -449,9 +462,10 @@ public enum RepositoryWebsiteChecks {
 actor WebsiteInspectionSession {
     private var tasks: [String: Task<WebsiteProbeResult, Never>] = [:]
     private var domainTask: Task<WebsiteDomainResolution, Error>?
-    func domains(_ context: RepositoryInspectionContext, declared: [String], loader: WebsiteInventoryLoader?) async throws -> WebsiteDomainResolution {
+    func domains(_ context: RepositoryInspectionContext, declared: [String], policy: RepositoryCheckPolicy.WebsitePolicy,
+                 loader: WebsiteInventoryLoader?) async throws -> WebsiteDomainResolution {
         if let domainTask { return try await domainTask.value }
-        let task = Task { try await WebsiteDomainResolution.load(context, declared: declared, loader: loader) }
+        let task = Task { try await WebsiteDomainResolution.load(context, declared: declared, policy: policy, loader: loader) }
         domainTask = task
         return try await task.value
     }

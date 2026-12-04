@@ -288,6 +288,129 @@ final class RepositoryCIChecksTests: XCTestCase {
         XCTAssertNotNil(report.unavailableChecks["ci.coverage"])
     }
 
+    func testDeclaredCommandsCoverMixedEcosystemsWithoutComponentDiscovery() async throws {
+        try """
+        {"ci":{"commands":[
+          {"id":"web","command":"pnpm test"},
+          {"id":"api","command":"uv run --exclude-newer '7 days' pytest","workingDirectory":"api"},
+          {"id":"worker","command":"cargo test --workspace","workingDirectory":"worker"},
+          {"id":"quality","command":"./tools/quality"}
+        ],"components":[{"path":"legacy","requires":["test"]}]}}
+        """.write(to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        try workflow("ci.yml", """
+        on: [push, pull_request]
+        jobs:
+          checks:
+            steps:
+              - run: "pnpm test"
+                working-directory: .
+              - run: |
+                  uv run --exclude-newer "7 days" pytest
+                working-directory: api
+              - run: cargo  test --workspace
+              - run: ./tools/quality
+                working-directory: .
+            defaults:
+              run:
+                working-directory: worker
+        """)
+        let report = await coverageCatalog().inspect(snapshot(files: []))
+        XCTAssertEqual(report.status(for: "ci.coverage"), .passed)
+    }
+
+    func testDeclaredCommandsMatchSeparateLinesOfLiteralRunBlock() async throws {
+        try """
+        {"ci":{"commands":[
+          {"id":"test","command":"pnpm test"},
+          {"id":"backbone","command":"pnpm test:backbone"}
+        ]}}
+        """.write(to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        let workflowPrefix = "on: push\njobs:\n  check:\n    steps:\n      - name: Test\n"
+        let catalog = coverageCatalog()
+
+        for marker in ["|", "|-", "|+"] {
+            try workflow("ci.yml", workflowPrefix + "        run: \(marker)\n          pnpm test\n          pnpm test:backbone\n")
+            let report = await catalog.inspect(snapshot())
+            XCTAssertEqual(report.status(for: "ci.coverage"), .passed, marker)
+        }
+
+        try workflow("ci.yml", workflowPrefix + "        run: |\n          pnpm test:backbone\n          pnpm test:other\n")
+        let missing = await catalog.inspect(snapshot())
+        XCTAssertEqual(missing.status(for: "ci.coverage"), .findings)
+        XCTAssertEqual(missing.findings().map(\.subject), ["command#test"])
+
+        for block in [
+            ">\n          pnpm test\n          pnpm test:backbone",
+            "|\n          exit 0\n          pnpm test\n          pnpm test:backbone",
+            "|\n          cd agent-backbone\n          pnpm test\n          pnpm test:backbone",
+            "|\n          pnpm test || true\n          pnpm test:backbone"
+        ] {
+            try workflow("ci.yml", workflowPrefix + "        run: " + block + "\n")
+            let report = await catalog.inspect(snapshot())
+            XCTAssertEqual(report.status(for: "ci.coverage"), .incomplete, block)
+        }
+    }
+
+    func testDeclaredCommandsFindWrongArgumentsDirectoriesAndSuppressedFailures() async throws {
+        try """
+        {"ci":{"commands":[{"id":"python","command":"uv run pytest","workingDirectory":"api"},
+          {"id":"rust","command":"cargo test --workspace"},
+          {"id":"web","command":"pnpm test"},
+          {"id":"quality","command":"make check"}]}}
+        """.write(to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        try workflow("ci.yml", """
+        on: push
+        jobs:
+          checks:
+            steps:
+              - run: uv run pytest
+              - run: cargo test
+              - run: echo 'pnpm test'
+              - run: pnpm test
+                continue-on-error: true
+              - run: make check
+                if: false
+          tolerated:
+            continue-on-error: true
+            steps:
+              - run: make check
+        """)
+        let report = await coverageCatalog().inspect(snapshot())
+        XCTAssertEqual(report.status(for: "ci.coverage"), .findings)
+        XCTAssertEqual(Set(report.findings().map(\.subject)), ["command#python", "command#rust", "command#web", "command#quality"])
+    }
+
+    func testDeclaredCommandsKeepAmbiguousExecutionIncomplete() async throws {
+        try #"{"ci":{"commands":[{"id":"rust","command":"cargo test --workspace"}]}}"#
+            .write(to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        for step in [
+            "run: cargo test --workspace || true",
+            "run: cargo test --workspace\n          --exclude worker",
+            "run: cargo test --workspace\n        working-directory: ${{ matrix.path }}",
+            "run: cargo test --workspace\n        shell: python {0}"
+        ] {
+            try workflow("ci.yml", "on: push\njobs:\n  checks:\n    steps:\n      - " + step)
+            let report = await coverageCatalog().inspect(snapshot())
+            XCTAssertEqual(report.status(for: "ci.coverage"), .incomplete, step)
+        }
+    }
+
+    func testMalformedDeclaredCommandsDoNotFallBackToDiscovery() async throws {
+        for commands in [
+            "[]", "null",
+            #"[{"id":"test","command":"pnpm test"},{"id":"test","command":"cargo test"}]"#,
+            #"[{"id":"test","command":"pnpm test","workingDirectory":"../other"}]"#,
+            #"[{"id":"test","command":"pnpm test || true"}]"#,
+            #"[{"id":"test","command":"pnpm test","optional":true}]"#
+        ] {
+            try "{\"ci\":{\"commands\":\(commands)}}"
+                .write(to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+            try workflow("ci.yml", "on: push\njobs:\n  checks:\n    steps:\n      - run: pnpm test")
+            let report = await coverageCatalog().inspect(snapshot())
+            XCTAssertEqual(report.status(for: "ci.coverage"), .incomplete, commands)
+        }
+    }
+
     func testSafeAnnotationLocationsExcludeMessagesAndUnownedMetadata() async throws {
         var node = checkNode("FAILURE", started: "2026-10-27T01:00:00Z")
         func annotation(_ path: String, _ title: String, _ line: Int) -> [String: Any] {

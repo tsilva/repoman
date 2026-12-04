@@ -41,31 +41,19 @@ struct WebsiteTrafficSite: Identifiable, Hashable, Sendable {
     let query: WebsiteTrafficQuery?
     var id: String { query.map { "\($0.propertyId)/\(hostname)" } ?? "unavailable/\(repository)/\(hostname)" }
 
-    static func sites(in configuration: GA4TrafficConfiguration) -> [Self] {
-        var seen = Set<String>()
-        let sites = configuration.repositories.keys.sorted().flatMap { repository -> [Self] in
-            guard let binding = configuration.repositories[repository] else { return [] }
-            let validated = configuration.query(for: repository, window: .sevenDays)
-            let hosts = binding.hostnames ?? []
-            guard !hosts.isEmpty else {
-                return [Self(repository: repository, hostname: repository, query: nil)]
-            }
-            return hosts.sorted().compactMap { host in
-                let hostname = host.lowercased()
-                let query = validated.map {
-                    WebsiteTrafficQuery(reader: $0.reader, propertyId: $0.propertyId, hostname: hostname,
-                                        arguments: $0.arguments)
-                }
-                let site = Self(repository: repository, hostname: hostname, query: query)
-                guard seen.insert(site.id).inserted else { return nil }
-                return site
-            }
+    static func sites(in configuration: GA4TrafficConfiguration, repository: String) -> [Self] {
+        guard let binding = configuration.repositories[repository] else { return [] }
+        let validated = configuration.reportBinding(for: repository)
+        let hosts = validated?.hostnames ?? Set((binding.hostnames ?? []).map { $0.lowercased() }).sorted()
+        guard !hosts.isEmpty else {
+            return [Self(repository: repository, hostname: repository, query: nil)]
         }
-        // Conflicting property mappings cannot both contribute to portfolio totals for the same host.
-        return Dictionary(grouping: sites, by: \.hostname).values.map { group in
-            let site = group[0]
-            return group.count == 1 ? site : Self(repository: group.map(\.repository).sorted().joined(separator: ", "),
-                                                  hostname: site.hostname, query: nil)
+        return hosts.map { hostname in
+            let query = validated.map {
+                WebsiteTrafficQuery(reader: $0.reader, propertyId: $0.propertyId, hostname: hostname,
+                                    arguments: $0.arguments)
+            }
+            return Self(repository: repository, hostname: hostname, query: query)
         }.sorted { $0.hostname.localizedStandardCompare($1.hostname) == .orderedAscending }
     }
 }
@@ -140,6 +128,7 @@ struct WebsiteTrafficQuery: Hashable, Sendable {
     }
 
     private func run(_ request: Data) throws -> Data {
+        try Task.checkCancellation()
         let executable = URL(fileURLWithPath: reader).resolvingSymlinksInPath()
         guard reader.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: executable.path),
               try executable.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,

@@ -46,10 +46,12 @@ final class RepositoryIssuesTests: XCTestCase {
     func testExternallyCorrectedFindingDisappearsAfterRefresh() throws {
         let repo = try repository("external-fix", initialFiles: ["README.md", ".gitignore"])
         let initial = issues.findings(in: try GitRepositoryScanner.scan(repo))
-        XCTAssertTrue(RepositoryIssueListItem.items(findings: initial).contains { $0.finding.checkID == "files.license" })
+        let finding = try XCTUnwrap(initial.first { $0.checkID == "files.required" })
+        XCTAssertEqual(finding.evidence, "Missing at the repository root: LICENSE.")
+        XCTAssertEqual(finding.severity, .information)
         try write("LICENSE", "Example license", in: repo)
         let current = issues.findings(in: try GitRepositoryScanner.scan(repo))
-        XCTAssertFalse(RepositoryIssueListItem.items(findings: current).contains { $0.finding.checkID == "files.license" })
+        XCTAssertFalse(current.contains { $0.checkID == "files.required" })
     }
 
     func testFlatIssueOrderingKeepsEveryInstanceInCategoryAndCheckOrder() {
@@ -81,7 +83,7 @@ final class RepositoryIssuesTests: XCTestCase {
         XCTAssertEqual(RepositoryIssueStatus.counts(in: ordered), [.finding: 1, .incomplete: 1])
     }
 
-    func testFileChecksRecognizeVariantsAndDoNotTreatUnknownAsMissing() throws {
+    func testRequiredFilesRecognizeVariantsAndDoNotTreatUnknownAsMissing() throws {
         let repo = try repository("files")
         try write("ReadMe.rst", "Docs", in: repo)
         try write("LICENCE.txt", "Terms", in: repo)
@@ -91,7 +93,61 @@ final class RepositoryIssuesTests: XCTestCase {
         let unknown = RepositorySnapshot(url: repo, name: "files", branch: "main", upstream: nil, remoteURL: nil,
                                          ahead: nil, behind: nil, changes: [], staleBranches: [], worktrees: [], commits: [])
         XCTAssertTrue(issues.findings(in: unknown).isEmpty)
+        let check = try XCTUnwrap(issues.checks.first { $0.id == "files.required" })
+        XCTAssertNotNil(check.availability(unknown))
         XCTAssertFalse(issues.checks.contains { $0.id.hasPrefix("inspection.") })
+    }
+
+    func testSharedManifestMergesObjectsAndKeepsExceptionsLocal() throws {
+        let repo = try repository("shared-policy", initialFiles: ["README.md"])
+        try write(".repoman.json", #"{"notebooks":{"enabled":false},"ci":{"expectedChecks":[]},"requiredFiles":[]}"#, in: repo)
+        let shared = #"{"notebooks":{"enabled":true,"maximumOutputBytes":4096},"ci":{"components":[{"path":"."}],"expectedChecks":[{"name":"test"}]},"exceptions":{"example":{"file":"Shared reason"}},"requiredFiles":[{"name":"NOTICE","names":["NOTICE"]}]}"#
+        var context = RepositoryInspectionContext(snapshot: try GitRepositoryScanner.scan(repo))
+        context.ownerPolicy = try OwnerCheckPolicy.validated(Data(shared.utf8), source: "fixture/.github")
+        let policy = try RepositoryCheckPolicy.load(context)
+        XCTAssertEqual(policy.notebooks.enabled, false)
+        XCTAssertEqual(policy.notebooks.maximumOutputBytes, 4096)
+        XCTAssertEqual(policy.ci.components?.map(\.path), ["."])
+        XCTAssertTrue(policy.ci.expectedChecks.isEmpty)
+        XCTAssertTrue(policy.exceptions.isEmpty)
+        XCTAssertTrue(policy.requiredFiles.isEmpty)
+    }
+
+    func testSharedThresholdsAndTelemetryDefaultsMergeWithLocalSettings() throws {
+        let repo = try repository("policy-defaults")
+        let shared = #"{"stashAgeDays":45,"maximumTrackedFileBytes":20971520,"websitePolicy":{"telemetryDefaults":{"ga4":"optional","sentry":"disabled"}}}"#
+        var context = RepositoryInspectionContext(snapshot: try GitRepositoryScanner.scan(repo))
+        context.ownerPolicy = try OwnerCheckPolicy.validated(Data(shared.utf8), source: "fixture/.github")
+        XCTAssertEqual(try RepositoryCheckPolicy.load(context).stashAgeDays, 45)
+        try write(".repoman.json", #"{"stashAgeDays":60,"websitePolicy":{"telemetryDefaults":{"ga4":"required"}}}"#, in: repo)
+        var local = RepositoryInspectionContext(snapshot: try GitRepositoryScanner.scan(repo))
+        local.ownerPolicy = context.ownerPolicy
+        let policy = try RepositoryCheckPolicy.load(local)
+        XCTAssertEqual(policy.stashAgeDays, 60)
+        XCTAssertEqual(policy.maximumTrackedFileBytes, 20_971_520)
+        XCTAssertEqual(policy.websitePolicy.telemetryDefault(for: "ga4").expectation, .required)
+        XCTAssertEqual(policy.websitePolicy.telemetryDefault(for: "sentry").expectation, .disabled)
+    }
+
+    func testPublishedSharedManifestUsesOnlyRegularFileAtVerifiedDefaultBranchCommit() throws {
+        let sha = String(repeating: "a", count: 40)
+        let manifest = #"{"requiredFiles":[]}"#
+        let tree = #"{"data":{"repository":{"nameWithOwner":"fixture/.github","isArchived":false,"defaultBranchRef":{"target":{"oid":"\#(sha)","tree":{"entries":[{"name":".repoman.json","mode":33188}]}}}}}}"#
+        let blob = #"{"data":{"repository":{"object":{"text":"{\"requiredFiles\":[]}","byteSize":\#(manifest.utf8.count),"isBinary":false}}}}"#
+        var requests = [[String]]()
+        let result = try OwnerCheckPolicy.published(owner: "fixture") { arguments in
+            try GitHubVault.validate(arguments)
+            requests.append(arguments)
+            return Data((requests.count == 1 ? tree : blob).utf8)
+        }
+        XCTAssertEqual(result.data, Data(manifest.utf8))
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertTrue(requests[1].contains("ref=\(sha):.repoman.json"))
+        let wrongPath = requests[1].map { $0.replacingOccurrences(of: ":.repoman.json", with: ":other.json") }
+        XCTAssertThrowsError(try GitHubVault.validate(wrongPath))
+        XCTAssertThrowsError(try OwnerCheckPolicy.published(owner: "fixture") { _ in
+            Data(tree.replacingOccurrences(of: "33188", with: "40960").utf8)
+        })
     }
 
     func testDivergenceProducesOneFindingAndWorktreesAreInformational() {
@@ -110,9 +166,9 @@ final class RepositoryIssuesTests: XCTestCase {
         let repo = try repository("directories")
         try FileManager.default.createDirectory(at: repo.appendingPathComponent("README.md"), withIntermediateDirectories: false)
         try FileManager.default.createDirectory(at: repo.appendingPathComponent(".gitignore"), withIntermediateDirectories: false)
-        let findings = issues.findings(in: try GitRepositoryScanner.scan(repo))
-        XCTAssertTrue(findings.contains { $0.checkID == "files.readme" })
-        XCTAssertTrue(findings.contains { $0.checkID == "files.gitignore" })
+        let findings = issues.findings(in: try GitRepositoryScanner.scan(repo)).filter { $0.checkID == "files.required" }
+        XCTAssertEqual(findings.map(\.evidence), ["Missing at the repository root: README, .gitignore, LICENSE."])
+        XCTAssertEqual(findings.map(\.severity), [.attention])
     }
 
     func testUnknownUpstreamCountsRemainVisibleAsUnknown() {

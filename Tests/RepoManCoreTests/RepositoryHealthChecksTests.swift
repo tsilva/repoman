@@ -144,8 +144,26 @@ final class RepositoryHealthChecksTests: XCTestCase {
         XCTAssertFalse(finding.evidence.contains(String(repeating: "a", count: 20)))
         XCTAssertTrue(report.unavailableChecks.isEmpty)
     }
+    func testLargeJSONAndLegacyNoticesAreScannedByBothChecks() async throws {
+        let token = "ghp_" + String(repeating: "a", count: 36)
+        let conflict = "<<<<<<< HEAD\r\ncurrent\r\n=======\r\nincoming\r\n>>>>>>> branch\r\n"
+        let content = "\"\(token)\"\r\n" + conflict
+        try write("artwork.json", "\"" + String(repeating: "x", count: 2_900_000) + "\"\r\n" + content)
+        try (Data([0x82, 0xe9, 0x0d, 0x0a]) + Data(content.utf8)).write(to: root.appendingPathComponent("notice.txt"))
+        try git(["add", "."])
+        let report = try await RepositoryChecker.run(at: root, checkIDs: ["files.secrets", "files.mergeMarkers"])
+        for id in ["files.secrets", "files.mergeMarkers"] {
+            let check = try XCTUnwrap(report.checks.first { $0.id == id })
+            XCTAssertNil(check.reason)
+            XCTAssertEqual(Set(check.findings.map(\.subject)), ["artwork.json", "notice.txt"])
+            for finding in check.findings {
+                XCTAssertTrue(finding.evidence.contains(id == "files.secrets" ? "GitHub token at line 2" : "lines 3"))
+                XCTAssertFalse(finding.evidence.contains(token))
+            }
+        }
+    }
     func testOversizedTextAndEscapingSymlinksStayUnavailable() async throws {
-        try write("big.txt", String(repeating: "x", count: 1_048_577))
+        try write("big.txt", String(repeating: "x", count: 8_388_609))
         try git(["add", "."])
         for id in ["files.secrets", "files.mergeMarkers"] { let report = try await inspect(id); XCTAssertNotNil(report.unavailableChecks[id]) }
         try git(["rm", "--cached", "big.txt"])
@@ -163,12 +181,23 @@ final class RepositoryHealthChecksTests: XCTestCase {
         let after = try await inspect("files.secrets")
         if case .unknown = catalog("files.secrets").verify(finding, in: after) {} else { XCTFail("Binary text resolved secret finding") }
     }
+    func testLegacyFallbackKeepsBinaryTextUnavailable() async throws {
+        try Data([0x02, 0xff, 0x0a]).write(to: root.appendingPathComponent("binary.txt"))
+        try git(["add", "binary.txt"])
+        for id in ["files.secrets", "files.mergeMarkers"] {
+            let report = try await inspect(id)
+            XCTAssertNotNil(report.unavailableChecks[id])
+        }
+    }
     func testFileThresholdAndReasonedException() async throws {
         try write("asset.dat", String(repeating: "x", count: 2048))
         try write(".repoman.json", #"{"version":1,"maximumTrackedFileBytes":1024}"#)
         try git(["add", "asset.dat"])
         let before = try await inspect("files.oversized")
         XCTAssertEqual(before.findings().map(\.subject), ["asset.dat"])
+        XCTAssertEqual(before.findings().map(\.severity), [.blocked])
+        let report = try await RepositoryChecker.run(at: root, checkIDs: ["files.oversized"])
+        XCTAssertEqual(report.exitCode, 1)
         try write(".repoman.json", #"{"version":1,"maximumTrackedFileBytes":1024,"exceptions":{"files.oversized":{"asset.dat":"Intentional fixture"}}}"#)
         let after = try await inspect("files.oversized")
         XCTAssertTrue(after.findings().isEmpty)

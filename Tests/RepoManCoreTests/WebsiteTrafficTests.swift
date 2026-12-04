@@ -35,18 +35,19 @@ final class WebsiteTrafficTests: XCTestCase {
     }
 
     func testSitesDeduplicateExactBindingsAndNeverInventProductionHosts() {
-        let configuration = GA4TrafficConfiguration(reportReader: "/reader", realtimeReader: nil, repositories: [
-            "owner/site": .init(propertyId: "123", hostnames: ["site.example", "www.site.example"], streamIds: nil),
-            "owner/duplicate": .init(propertyId: "123", hostnames: ["SITE.example"], streamIds: nil),
-            "owner/unknown": .init(propertyId: "123", hostnames: nil, streamIds: nil),
-            "owner/invalid": .init(propertyId: "bad", hostnames: ["invalid.example"], streamIds: nil)
+        let configuration = GA4TrafficConfiguration(reportReader: "/reader", repositories: [
+            "owner/site": .init(propertyId: "123", hostnames: ["site.example", "SITE.example", "www.site.example"]),
+            "owner/duplicate": .init(propertyId: "123", hostnames: ["SITE.example"]),
+            "owner/unknown": .init(propertyId: "123", hostnames: nil),
+            "owner/invalid": .init(propertyId: "bad", hostnames: ["invalid.example"])
         ])
-        let sites = WebsiteTrafficSite.sites(in: configuration)
-        XCTAssertEqual(sites.count, 4)
+        let sites = WebsiteTrafficSite.sites(in: configuration, repository: "owner/site")
+        XCTAssertEqual(sites.map(\.hostname), ["site.example", "www.site.example"])
         XCTAssertEqual(sites.compactMap(\.query).count, 2)
-        XCTAssertEqual(sites.filter { $0.hostname == "site.example" }.count, 1)
-        XCTAssertNil(sites.first { $0.hostname == "owner/unknown" }?.query)
-        XCTAssertNil(sites.first { $0.hostname == "invalid.example" }?.query)
+        XCTAssertEqual(WebsiteTrafficSite.sites(in: configuration, repository: "owner/duplicate").first?.query, sites.first?.query)
+        XCTAssertNil(WebsiteTrafficSite.sites(in: configuration, repository: "owner/unknown").first?.query)
+        XCTAssertNil(WebsiteTrafficSite.sites(in: configuration, repository: "owner/invalid").first?.query)
+        XCTAssertTrue(WebsiteTrafficSite.sites(in: configuration, repository: "owner/missing").isEmpty)
     }
 
     func testTotalsUseDistinctFullWindowUsersAndWeightedEngagementInputs() throws {
@@ -61,14 +62,13 @@ final class WebsiteTrafficTests: XCTestCase {
         XCTAssertEqual(WebsiteTrafficTotals.change(150, from: 100), 0.5)
     }
 
-    func testConflictingPropertiesForOneHostCannotDoubleCountPortfolio() {
-        let configuration = GA4TrafficConfiguration(reportReader: "/reader", realtimeReader: nil, repositories: [
-            "owner/site": .init(propertyId: "123", hostnames: ["site.example"], streamIds: nil),
-            "owner/other": .init(propertyId: "456", hostnames: ["site.example"], streamIds: nil)
+    func testSameHostnameUsesTheSelectedRepositoryBinding() {
+        let configuration = GA4TrafficConfiguration(reportReader: "/reader", repositories: [
+            "owner/site": .init(propertyId: "123", hostnames: ["site.example"]),
+            "owner/other": .init(propertyId: "456", hostnames: ["site.example"])
         ])
-        let sites = WebsiteTrafficSite.sites(in: configuration)
-        XCTAssertEqual(sites.count, 1)
-        XCTAssertNil(sites.first?.query)
+        XCTAssertEqual(WebsiteTrafficSite.sites(in: configuration, repository: "owner/site").first?.query?.propertyId, "123")
+        XCTAssertEqual(WebsiteTrafficSite.sites(in: configuration, repository: "owner/other").first?.query?.propertyId, "456")
     }
 
     func testEmptyIsZeroButTruncationThresholdingSamplingAndInvalidCountsAreRejected() throws {

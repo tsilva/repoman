@@ -2,21 +2,28 @@ import Foundation
 
 /// Owned by one refresh so successful and failed reads are both shared by all repositories.
 public actor SearchConsoleSitemapInventory {
-    typealias Reader = @Sendable () async throws -> Set<String>
-    private var task: Task<Set<String>, Error>?
+    typealias Reader = @Sendable (String) async throws -> Set<String>
+    private var tasks: [String: Task<Set<String>, Error>] = [:]
 
     public init() {}
 
-    func load(_ reader: @escaping Reader) async throws -> Set<String> {
-        if let task { return try await task.value }
-        let task = Task { try await reader() }
-        self.task = task
+    func load(_ property: String, reader: @escaping Reader) async throws -> Set<String> {
+        if let task = tasks[property] { return try await task.value }
+        let task = Task { try await reader(property) }
+        tasks[property] = task
         return try await task.value
     }
 
-    static let endpoint = "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Atsilva.eu/sitemaps"
+    static func endpoint(property: String) throws -> String {
+        guard let domain = RepositoryCheckPolicy.WebsitePolicy.propertyDomain(property) else { throw ReadError.invalidProperty }
+        return "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3A\(domain)/sitemaps"
+    }
 
-    static func read() async throws -> Set<String> {
+    static func read(property: String) async throws -> Set<String> {
+        let url = try endpoint(property: property)
+        let allowedProperty = ProcessInfo.processInfo.environment["REPOMAN_SEARCH_CONSOLE_PROPERTY"]
+            ?? UserDefaults.standard.string(forKey: "searchConsoleProperty")
+        guard allowedProperty == property else { throw ReadError.propertyNotApproved }
         let path = ProcessInfo.processInfo.environment["REPOMAN_SEARCH_CONSOLE_READER"]
             ?? UserDefaults.standard.string(forKey: "searchConsoleReaderPath")
         guard let path, path.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: path),
@@ -27,7 +34,7 @@ public actor SearchConsoleSitemapInventory {
         let response: Data
         do {
             response = try await Task.detached(priority: .utility) {
-                try GitHubCLI.run([endpoint], executable: URL(fileURLWithPath: path), timeout: 15)
+                try GitHubCLI.run([url], executable: URL(fileURLWithPath: path), timeout: 15)
             }.value
         } catch {
             throw ReadError.requestFailed
@@ -55,13 +62,15 @@ public actor SearchConsoleSitemapInventory {
     }
 
     enum ReadError: LocalizedError {
-        case readerUnavailable, requestFailed, invalidResponse
+        case readerUnavailable, requestFailed, invalidResponse, invalidProperty, propertyNotApproved
 
         var errorDescription: String? {
             switch self {
             case .readerUnavailable: "Search Console access is unverified. Configure an approved read-only Search Console reader."
-            case .requestFailed: "Search Console could not list sitemaps for sc-domain:tsilva.eu. Check reader authentication, property access, and connectivity."
+            case .requestFailed: "Search Console could not list sitemaps for the configured property. Check reader authentication, property access, and connectivity."
             case .invalidResponse: "Search Console returned an invalid sitemap inventory. Submission could not be verified."
+            case .invalidProperty: "Search Console requires a valid sc-domain property."
+            case .propertyNotApproved: "Configure the approved Search Console reader for this property before checking submissions."
             }
         }
     }
@@ -74,15 +83,18 @@ struct WebsiteProject: Sendable {
     let repository: String?
     let domains: [String]
     var productionAliases: [String] = []
+    var delivery: VercelProductionProject?
 }
 
 struct WebsiteDomainResolution: Sendable {
     let domains: [String]
+    let customDomains: [String]
     let reason: String?
     var cached = false
     var projectsWithoutDomain: [WebsiteProject] = []
 
-    static func load(_ context: RepositoryInspectionContext, declared: [String], loader: WebsiteInventoryLoader?) async throws -> Self {
+    static func load(_ context: RepositoryInspectionContext, declared: [String],
+                     policy: RepositoryCheckPolicy.WebsitePolicy = .init(), loader: WebsiteInventoryLoader?) async throws -> Self {
         let github = GitHubCI.repository(context.snapshot.remoteURL).map { ($0.owner + "/" + $0.name).lowercased() }
         let manifestID = try WebsiteDomains.projectID(context)
         var linkedID = manifestID
@@ -97,7 +109,8 @@ struct WebsiteDomainResolution: Sendable {
             linkedID = id
         }
         guard github != nil || linkedID != nil else {
-            return Self(domains: declared, reason: declared.isEmpty ? nil : "No supported GitHub remote or Vercel project link; additional production domains could not be discovered.")
+            return Self(domains: declared, customDomains: declared,
+                        reason: declared.isEmpty ? nil : "No supported GitHub remote or Vercel project link; additional production domains could not be discovered.")
         }
         do {
             let projects: [WebsiteProject], cached: Bool
@@ -112,16 +125,22 @@ struct WebsiteDomainResolution: Sendable {
                 if let repository = $0.repository { return repository == github }
                 return linkedID != nil && $0.id == linkedID
             }
-            let missingDomain = matched.filter { $0.domains.isEmpty && !$0.productionAliases.isEmpty }
-            let domains = Set(declared).union(matched.flatMap(\.domains))
-                .union(missingDomain.flatMap(\.productionAliases)).sorted()
+            let missingDomain = matched.compactMap { project -> WebsiteProject? in
+                guard !project.domains.contains(where: policy.permitsDomain) else { return nil }
+                let aliases = Set(project.productionAliases).union(project.domains).sorted()
+                guard !aliases.isEmpty else { return nil }
+                return WebsiteProject(id: project.id, repository: project.repository, domains: [], productionAliases: aliases)
+            }
+            let customDomains = Set(declared).union(matched.flatMap(\.domains).filter(policy.permitsDomain))
+            let domains = customDomains.union(missingDomain.flatMap(\.productionAliases)).sorted()
             guard domains.count <= 32 else { throw InspectionError.blocked("More than 32 production domains mapped to this repository.") }
             let reason = linkedID != nil && !matched.contains(where: { $0.id == linkedID })
                 ? "The configured Vercel project was not matched in the accessible production inventory."
                 : nil
-            return Self(domains: domains, reason: reason, cached: cached, projectsWithoutDomain: missingDomain)
+            return Self(domains: domains, customDomains: customDomains.sorted(), reason: reason, cached: cached, projectsWithoutDomain: missingDomain)
         } catch {
-            return Self(domains: declared, reason: "Vercel production-domain inventory is unavailable. Install the Vercel CLI, sign in, and check access to all intended teams. Declared domains are still inspected; full coverage remains unverified.")
+            return Self(domains: declared, customDomains: declared,
+                        reason: "Vercel production-domain inventory is unavailable. Install the Vercel CLI, sign in, and check access to all intended teams. Declared domains are still inspected; full coverage remains unverified.")
         }
     }
 }
@@ -152,7 +171,21 @@ enum WebsiteDomainInventory {
         CheckSupport.matches(value, #"^[A-Za-z0-9_-]{1,128}$"#)
     }
 
-    static func load(command: Command = { try run($0) }) throws -> [WebsiteProject] {
+    static func productionDeployment(project: String, currentTarget: VercelProductionProject.Target) throws -> VercelProductionProject.Target {
+        struct Response: Decodable { let productionTarget: VercelProductionProject.Target }
+        let data = try run(["production-deployment", "--project", project])
+        let target = try JSONDecoder().decode(Response.self, from: data).productionTarget
+        guard target.projectId == project, target.id == currentTarget.id,
+              target.readyState == "READY", target.aliasAssigned == true,
+              currentTarget.prebuiltCommit == nil || target.prebuiltCommit == currentTarget.prebuiltCommit,
+              currentTarget.prebuiltRun == nil || target.prebuiltRun == currentTarget.prebuiltRun,
+              currentTarget.prebuiltRunAttempt == nil || target.prebuiltRunAttempt == currentTarget.prebuiltRunAttempt else {
+            throw InspectionError.blocked("Vercel Production target changed during inspection.")
+        }
+        return target
+    }
+
+    static func load(production: Bool = false, command: Command = { try run($0) }) throws -> [WebsiteProject] {
         let deadline = Date().addingTimeInterval(120)
         var requests = 0
         func request(_ arguments: [String]) throws -> [String: Any] {
@@ -171,6 +204,7 @@ enum WebsiteDomainInventory {
             for _ in 0..<32 {
                 let path = endpoint + (endpoint.contains("?") ? "&" : "?") + "limit=100" + (cursor.map { "&" + cursorKey + "=" + $0 } ?? "")
                 let arguments = ["api", path, "--raw"] + (scope.map { ["--scope", $0] } ?? [])
+                    + (production && key == "projects" ? ["--production-metadata"] : [])
                 let object = try request(arguments)
                 guard let items = object[key] as? [[String: Any]] else { throw InspectionError.blocked("Incomplete Vercel inventory response.") }
                 all += items
@@ -207,6 +241,11 @@ enum WebsiteDomainInventory {
                         repository = (parsed.owner + "/" + parsed.name).lowercased()
                     } else { repository = "unsupported-provider" }
                 }
+                if production {
+                    let metadata = try VercelProductionProject.decode(project, scope: team["id"] as? String)
+                    result.append(WebsiteProject(id: id, repository: repository, domains: [], delivery: metadata))
+                    continue
+                }
                 let assigned = try pages("/v9/projects/" + id + "/domains?production=true", key: "domains", scope: scope)
                 var domains: Set<String> = [], productionAliases: Set<String> = []
                 for domain in assigned {
@@ -216,12 +255,11 @@ enum WebsiteDomainInventory {
                     if let branch = domain["gitBranch"], !(branch is NSNull) { continue }
                     if let environment = domain["customEnvironmentId"], !(environment is NSNull) { continue }
                     if domain["verified"] as? Bool == false { continue }
-                    if WebsiteDomains.valid(host) {
-                        domains.insert(host)
-                    } else if WebsiteDomains.validVercelAlias(host) ||
-                                (domain["verified"] as? Bool == true && WebsiteDomains.validProductionHost(host)) {
+                    if WebsiteDomains.validVercelAlias(host) {
                         productionAliases.insert(host)
-                    } else if host == "tsilva.eu" || host.hasSuffix(".tsilva.eu") || host.hasSuffix(".vercel.app") {
+                    } else if WebsiteDomains.validProductionHost(host), domain["verified"] as? Bool == true {
+                        domains.insert(host)
+                    } else if host.hasSuffix(".vercel.app") || (domain["verified"] as? Bool == true && !WebsiteDomains.validProductionHost(host)) {
                         throw InspectionError.blocked("Invalid production domain hostname.")
                     }
                 }
@@ -232,15 +270,32 @@ enum WebsiteDomainInventory {
         return result
     }
 
-    private static func run(_ arguments: [String]) throws -> Data {
-        let directories = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+    static func executable(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> URL {
+        if let selected = environment["REPOMAN_VERCEL_EXECUTABLE"] {
+            let file = URL(fileURLWithPath: selected).resolvingSymlinksInPath()
+            guard selected.hasPrefix("/"), FileManager.default.isExecutableFile(atPath: selected),
+                  (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                throw InspectionError.blocked("The selected Vercel executable is unavailable.")
+            }
+            return URL(fileURLWithPath: selected)
+        }
+        let directories = (environment["PATH"] ?? "").split(separator: ":").map(String.init)
         let paths = directories.map { $0 + "/vercel" } + ["/opt/homebrew/bin/vercel", "/usr/local/bin/vercel"]
         guard let path = paths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else {
             throw InspectionError.blocked("Vercel CLI is unavailable.")
         }
-        // Reuse the existing bounded subprocess runner, never its provider diagnostics.
-        // Native CLI authentication is retained; tokens and env values are never read.
-        do { return try GitHubCLI.run(arguments + ["--non-interactive"], executable: URL(fileURLWithPath: path), timeout: 15) }
+        return URL(fileURLWithPath: path)
+    }
+
+    static func run(_ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment) throws -> Data {
+        let executable = try executable(environment: environment)
+        let external = environment["REPOMAN_VERCEL_EXECUTABLE"] != nil
+        // The external reader accepts inventory arguments and runs with closed input.
+        let invocation = external ? arguments : arguments + ["--non-interactive"]
+        do {
+            return try GitHubCLI.run(invocation, executable: executable, timeout: 15,
+                                     standardInput: external ? .nullDevice : nil, environment: environment)
+        }
         catch { throw InspectionError.blocked("Vercel inventory failed; check CLI authentication and team access.") }
     }
 }

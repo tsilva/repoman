@@ -9,15 +9,15 @@ final class RegistryReleaseEvidenceTests: XCTestCase {
         .init(ecosystem: ecosystem, name: name, version: version, lockfile: ecosystem == "npm" ? "pnpm-lock.yaml" : "uv.lock",
               source: ecosystem, integrity: ecosystem == "npm" ? (integrity ?? self.integrity) : nil, tarball: nil)
     }
-    private func npm(published: String = "2026-10-03T12:00:00Z", deprecated: Any? = nil) -> [String: Any] {
+    private func npm(published: String = "2026-10-08T12:00:00Z", deprecated: Any? = nil) -> [String: Any] {
         var version: [String: Any] = ["name":"child", "version":"1.0.0", "dist":["integrity":integrity, "tarball":"https://registry.npmjs.org/child/-/child-1.0.0.tgz"]]
         if let deprecated { version["deprecated"] = deprecated }
         return ["name":"child", "time":["1.0.0":published], "versions":["1.0.0":version]]
     }
-    private func pypi(_ times: [String] = ["2026-10-03T12:00:00Z"], yanked: Bool = false) -> [String: Any] {
+    private func pypi(_ times: [String] = ["2026-10-08T12:00:00Z"], yanked: Bool = false) -> [String: Any] {
         ["info":["name":"Some_Package", "version":"1.0.0"], "urls":times.map { ["upload_time_iso_8601":$0, "yanked":yanked] as [String: Any] }]
     }
-    func testExactSevenDayBoundaryIsEligibleAndOneSecondBeforeIsTooYoung() {
+    func testExact48HourBoundaryIsEligibleAndOneSecondBeforeIsTooYoung() {
         let old = RegistryReleaseEvidence.evaluate([entry()], document: npm(), at: now)
         XCTAssertEqual(old.ageEligible, true); XCTAssertEqual(old.eligibleAt, now)
         XCTAssertEqual(RegistryReleaseEvidence.evaluate([entry()], document: npm(), at: now.addingTimeInterval(-1)).ageEligible, false)
@@ -51,11 +51,11 @@ final class RegistryReleaseEvidenceTests: XCTestCase {
     }
     func testPublicationFractionBeyondMillisecondsIsNotRoundedDown() {
         let observed = RegistryReleaseEvidence.date("2026-10-10T12:00:00Z")!.addingTimeInterval(0.123)
-        let verdict = RegistryReleaseEvidence.evaluate([entry()], document: npm(published:"2026-10-03T12:00:00.123456Z"), at: observed)
+        let verdict = RegistryReleaseEvidence.evaluate([entry()], document: npm(published:"2026-10-08T12:00:00.123456Z"), at: observed)
         XCTAssertEqual(verdict.ageEligible, false)
     }
     func testMissingMalformedTimezoneFreeAndFutureDatesRemainUnknown() {
-        for date in ["missing", "2026-10-03T12:00:00", "2026-10-11T12:00:00Z"] {
+        for date in ["missing", "2026-10-08T12:00:00", "2026-10-11T12:00:00Z"] {
             let verdict = RegistryReleaseEvidence.evaluate([entry()], document: npm(published: date), at: now)
             XCTAssertNil(verdict.ageEligible); XCTAssertNotNil(verdict.unknownReason)
         }
@@ -114,7 +114,7 @@ final class RegistryReleaseEvidenceTests: XCTestCase {
     }
     func testNumericPyPIYankedFlagsCannotBeMistakenForBooleanEvidence() throws {
         for number in [0,1] {
-            var doc=pypi();doc["urls"]=[["upload_time_iso_8601":"2026-10-03T12:00:00Z","yanked":number]]
+            var doc=pypi();doc["urls"]=[["upload_time_iso_8601":"2026-10-08T12:00:00Z","yanked":number]]
             let parsed=try JSONSerialization.jsonObject(with:JSONSerialization.data(withJSONObject:doc)) as! [String:Any]
             XCTAssertNotNil(RegistryReleaseEvidence.evaluate([entry("pypi",name:"some-package")],document:parsed,at:now).unknownReason)
         }

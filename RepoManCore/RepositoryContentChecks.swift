@@ -7,8 +7,9 @@ enum RepositoryContentChecks {
                 var findings: [RepositoryFinding] = []
                 guard let source = try context.trackedText(path) else { return [] }
                 var locations: [String] = []
-                for (index, line) in source.components(separatedBy: .newlines).enumerated() {
-                    let range = NSRange(line.startIndex..., in: line)
+                for (index, text) in source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
+                    let line = String(text)
+                    let range = NSRange(location: 0, length: line.utf16.count)
                     for (kind, pattern) in secretPatterns where pattern.firstMatch(in: line, range: range) != nil {
                         // Never include source lines, matches or token fragments in evidence.
                         locations.append("\(kind) at line \(index + 1)")
@@ -23,19 +24,19 @@ enum RepositoryContentChecks {
             CheckSupport.fileCheck("files.oversized", "Oversized tracked files", .setup, "doc.badge.ellipsis", inspect: { context, policy, path in
                 guard let size = try context.regularFileSize(path), size > policy.maximumTrackedFileBytes else { return [] }
                 return [CheckSupport.finding(context, "files.oversized", path, "Oversized tracked file",
-                    "\(path) is \(size) bytes; the repository threshold is \(policy.maximumTrackedFileBytes). Review intentional assets, external storage or LFS.", .setup, "doc.badge.ellipsis", severity: .information)]
+                    "\(path) is \(size) bytes; the repository threshold is \(policy.maximumTrackedFileBytes). Review intentional assets, external storage or LFS.", .setup, "doc.badge.ellipsis", severity: .blocked)]
             }),
             CheckSupport.fileCheck("files.mergeMarkers", "Merge markers left in files", .git, "exclamationmark.triangle", inspect: { context, _, path in
                 var findings: [RepositoryFinding] = []
                 // Documentation frequently teaches conflict resolution; opt-in examples via exceptions elsewhere.
                 guard !["md", "markdown", "rst", "adoc", "ipynb"].contains((path as NSString).pathExtension.lowercased()),
                       let source = try context.trackedText(path) else { return [] }
-                let lines = source.components(separatedBy: .newlines)
                 var start: Int?, separator = false, matches: [Int] = []
-                for (index, line) in lines.enumerated() {
+                for (index, text) in source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
                     // Ordinary source lines cannot be markers; avoid running a regex for them.
-                    guard let firstCharacter = line.first, "<=>".contains(firstCharacter) else { continue }
-                    let range = NSRange(line.startIndex..., in: line)
+                    guard let firstCharacter = text.first, "<=>".contains(firstCharacter) else { continue }
+                    let line = String(text)
+                    let range = NSRange(location: 0, length: line.utf16.count)
                     if firstCharacter == "<", conflictStart.firstMatch(in: line, range: range) != nil { start = index + 1; separator = false }
                     else if firstCharacter == "=", start != nil, conflictSeparator.firstMatch(in: line, range: range) != nil { separator = true }
                     else if firstCharacter == ">", let first = start, separator, conflictEnd.firstMatch(in: line, range: range) != nil { matches.append(first); start = nil; separator = false }

@@ -34,7 +34,10 @@ enum RepoManManifest {
     /// Shared repository metadata is data; consumers need no RepoMan installation.
     static func object(_ context: RepositoryInspectionContext) throws -> [String: Any] {
         guard try context.exists(path) else { return [:] }
-        let data = Data(try context.readText(path).utf8)
+        return try object(Data(context.readText(path).utf8))
+    }
+
+    static func object(_ data: Data) throws -> [String: Any] {
         guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw InspectionError.blocked("Invalid .repoman.json object.")
         }
@@ -47,7 +50,7 @@ enum RepoManManifest {
         return object
     }
 
-    private static func rejectDuplicateKeys(_ data: Data) throws {
+    static func rejectDuplicateKeys(_ data: Data) throws {
         // JSONSerialization accepts duplicate keys. Reject them at every depth,
         // including equivalent escaped spellings, before any policy is consumed.
         let bytes = Array(data)
@@ -195,12 +198,13 @@ enum RepositoryMetadataChecks {
 
     private static func privateVisibility(_ context: RepositoryInspectionContext, load: VisibilityLoader?) async throws -> RepositoryCheckResult {
         let policy = try RepositoryCheckPolicy.load(context)
-        let localPrivate = context.snapshot.name.lowercased().hasPrefix("private-") ||
-            context.snapshot.url.lastPathComponent.lowercased().hasPrefix("private-")
+        let localPrefix = policy.matchingPrivateNamePrefix(context.snapshot.name) ??
+            policy.matchingPrivateNamePrefix(context.snapshot.url.lastPathComponent)
         let remotes: [String]
         do { remotes = try remoteLines(context, ["remote"]) }
         catch { return .unavailable("Git remote configuration could not be read; private visibility cannot be verified.") }
-        var repositories: [String: GitHubCI.Repository] = [:], reasons: [String] = []
+        var repositories: [String: (repository: GitHubCI.Repository, prefix: String)] = [:]
+        var reasons: [String] = []
         for remote in remotes {
             for direction in ["fetch", "push"] {
                 do {
@@ -208,11 +212,11 @@ enum RepositoryMetadataChecks {
                     guard !urls.isEmpty else { throw InspectionError.blocked("No remote URL.") }
                     for url in urls {
                         guard let repository = GitHubCI.repository(url) else {
-                            if localPrivate { reasons.append("A configured \(direction) destination is not a supported GitHub remote; private visibility cannot be verified.") }
+                            if localPrefix != nil { reasons.append("A configured \(direction) destination is not a supported GitHub remote; private visibility cannot be verified.") }
                             continue
                         }
-                        guard localPrivate || repository.name.lowercased().hasPrefix("private-") else { continue }
-                        repositories[(repository.owner + "/" + repository.name).lowercased()] = repository
+                        guard let prefix = localPrefix ?? policy.matchingPrivateNamePrefix(repository.name) else { continue }
+                        repositories[(repository.owner + "/" + repository.name).lowercased()] = (repository, prefix)
                     }
                 } catch {
                     // Remote URLs can contain credentials; do not expose Git's diagnostics.
@@ -225,7 +229,7 @@ enum RepositoryMetadataChecks {
         }
         var findings: [RepositoryFinding] = []
         for key in repositories.keys.sorted() {
-            guard let repository = repositories[key] else { continue }
+            guard let (repository, prefix) = repositories[key] else { continue }
             let subject = repository.owner + "/" + repository.name
             do {
                 let visibility: GitHubRepositoryVisibility
@@ -236,9 +240,9 @@ enum RepositoryMetadataChecks {
                     if result.cached { context.markCached("github.privateVisibility") }
                 }
                 if visibility != .private {
-                    let trigger = localPrivate ? "The local folder name starts with private-" : "The GitHub repository name starts with private-"
+                    let trigger = localPrefix != nil ? "The local folder name" : "The GitHub repository name"
                     findings.append(CheckSupport.finding(context, "github.privateVisibility", subject,
-                        "Private-named repository is not private", "\(trigger), but \(subject) has \(visibility.rawValue.lowercased()) GitHub visibility. This destination must be private.", .setup, "lock.shield", severity: .blocked))
+                        "Private-named repository is not private", "\(trigger) starts with \(prefix), but \(subject) has \(visibility.rawValue.lowercased()) GitHub visibility. This destination must be private.", .setup, "lock.shield", severity: .blocked))
                 }
             } catch {
                 reasons.append("\(subject): GitHub private visibility could not be verified. Check repository access and gh authentication.")

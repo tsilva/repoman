@@ -73,6 +73,148 @@ final class RepositoryInboxTests: XCTestCase {
         XCTAssertEqual(changed.tasks.map(\.isComplete), [false, true])
     }
 
+    func testAddAndUndoPreserveExistingTasksCRLFNotesAndPermissions() throws {
+        let heading = "# Inbox\r\n\r\n## Todos\r\n\r\n"
+        let todos = "- [ ] First\r\n  Context.\r\n- [X] Already done"
+        let notes = "\r\n\r\n## Notes\r\nKeep this unchanged."
+        let source = heading + todos + notes
+        try write(source)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: inbox.path)
+        let initial = try RepositoryInboxFile.read(at: directory)
+        let updated = try RepositoryInboxFile.addTodo("  Fix café 🔧  ", in: initial)
+        XCTAssertEqual(updated.tasks.map(\.title), ["Fix café 🔧", "First", "Already done"])
+        XCTAssertEqual(updated.tasks.map(\.isComplete), [false, false, true])
+        XCTAssertEqual(updated.tasks.dropFirst().map(\.notes), initial.tasks.map(\.notes))
+        XCTAssertEqual(try Data(contentsOf: inbox), Data((heading + "- [ ] Fix café 🔧\r\n" + todos + notes).utf8))
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: inbox.path)[.posixPermissions] as? Int, 0o640)
+        _ = try RepositoryInboxFile.undoAddition(previous: initial, current: updated)
+        XCTAssertEqual(try Data(contentsOf: inbox), Data(source.utf8))
+    }
+
+    func testAddHandlesEmptyInboxMissingTodosAndMissingFinalNewline() throws {
+        let cases = [
+            ("", "## Todos\n\n- [ ] New\n"),
+            ("# Inbox\n", "# Inbox\n\n## Todos\n\n- [ ] New\n"),
+            ("## Notes\nKeep\n", "## Todos\n\n- [ ] New\n\n## Notes\nKeep\n"),
+            ("# Inbox\n\n## Notes\nKeep", "# Inbox\n\n## Todos\n\n- [ ] New\n\n## Notes\nKeep"),
+            ("## Todos\n- [ ] First", "## Todos\n- [ ] New\n- [ ] First"),
+            ("## Todos\nIntro\n\n### Today\n- [ ] First\n### Later\n- [ ] Second\n",
+             "## Todos\nIntro\n\n### Today\n- [ ] New\n- [ ] First\n### Later\n- [ ] Second\n")
+        ]
+        for (source, expected) in cases {
+            try write(source)
+            let initial = try RepositoryInboxFile.read(at: directory)
+            let updated = try RepositoryInboxFile.addTodo("New", in: initial)
+            XCTAssertEqual(try Data(contentsOf: inbox), Data(expected.utf8))
+            _ = try RepositoryInboxFile.undoAddition(previous: initial, current: updated)
+            XCTAssertEqual(try Data(contentsOf: inbox), Data(source.utf8))
+        }
+    }
+
+    func testFirstTodoCreatesIgnoredInboxAndUndoLeavesTheTitle() throws {
+        let rules = directory.appendingPathComponent(".gitignore")
+        let cases: [(original: String?, expected: String)] = [
+            (nil, "/INBOX.md\n"),
+            ("# Keep the existing patterns\r\n/build/", "# Keep the existing patterns\r\n/build/\r\n/INBOX.md\r\n"),
+            ("/INBOX.md  \n", "/INBOX.md  \n")
+        ]
+        for (original, expectedRules) in cases {
+            try FileManager.default.removeItem(at: rules)
+            if let original { try Data(original.utf8).write(to: rules) }
+            XCTAssertThrowsError(try RepositoryInboxFile.createAddingTodo("", at: directory))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+            XCTAssertEqual(try? String(contentsOf: rules, encoding: .utf8), original)
+
+            let created = try RepositoryInboxFile.createAddingTodo("Fix café 🔧", at: directory)
+            XCTAssertEqual(try String(contentsOf: inbox, encoding: .utf8), "# Inbox\n\n## Todos\n\n- [ ] Fix café 🔧\n")
+            XCTAssertEqual(try RepositoryInboxFile.read(at: directory), created)
+            XCTAssertTrue(RepositoryInboxFile.editingAllowed(at: directory))
+            XCTAssertEqual(try String(contentsOf: rules, encoding: .utf8), expectedRules)
+
+            let empty = try RepositoryInbox.empty(at: directory)
+            _ = try RepositoryInboxFile.undoAddition(previous: empty, current: created)
+            XCTAssertEqual(try String(contentsOf: inbox, encoding: .utf8), "# Inbox\n")
+            try FileManager.default.removeItem(at: inbox)
+        }
+    }
+
+    func testFirstTodoRejectsExistingAndTrackedPathsAndLinkedIgnoreRules() throws {
+        let rules = directory.appendingPathComponent(".gitignore")
+        try FileManager.default.removeItem(at: rules)
+        try write("An inbox created elsewhere.\n")
+        XCTAssertThrowsError(try RepositoryInboxFile.createAddingTodo("New", at: directory)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .changed)
+        }
+        XCTAssertEqual(try String(contentsOf: inbox, encoding: .utf8), "An inbox created elsewhere.\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rules.path))
+
+        _ = try GitRunner.run(["add", "-f", "--", "INBOX.md"], at: directory)
+        try FileManager.default.removeItem(at: inbox)
+        XCTAssertThrowsError(try RepositoryInboxFile.createAddingTodo("New", at: directory)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .readOnly)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: rules.path))
+        _ = try GitRunner.run(["rm", "--cached", "-f", "--", "INBOX.md"], at: directory)
+
+        let target = directory.appendingPathComponent("other-rules")
+        try Data("/build/\n".utf8).write(to: target)
+        try FileManager.default.createSymbolicLink(at: rules, withDestinationURL: target)
+        XCTAssertThrowsError(try RepositoryInboxFile.createAddingTodo("New", at: directory)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .unsafePath)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "/build/\n")
+    }
+
+    func testAddRejectsInvalidTitlesAndUnfinishedMarkdown() throws {
+        try write("## Todos\n\n```md\nUnclosed example\n")
+        let initial = try RepositoryInboxFile.read(at: directory)
+        for invalid in ["  ", "First\nSecond"] {
+            XCTAssertThrowsError(try RepositoryInboxFile.addTodo(invalid, in: initial)) {
+                XCTAssertEqual($0 as? RepositoryInboxError, .invalidTodoTitle)
+            }
+        }
+        XCTAssertThrowsError(try RepositoryInboxFile.addTodo("New", in: initial)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .unsupportedAddition)
+        }
+        XCTAssertEqual(try RepositoryInboxFile.read(at: directory), initial)
+    }
+
+    func testAddHonorsLocksPolicyAndConflictsIncludingUndo() throws {
+        let source = "## Todos\n- [ ] First\n"
+        try write(source)
+        let initial = try RepositoryInboxFile.read(at: directory)
+        do {
+            let descriptor = open(inbox.path, O_RDWR)
+            defer { close(descriptor) }
+            XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+            XCTAssertThrowsError(try RepositoryInboxFile.addTodo("New", in: initial)) {
+                XCTAssertEqual($0 as? RepositoryInboxError, .busy)
+            }
+        }
+        let updated = try RepositoryInboxFile.addTodo("New", in: initial)
+        XCTAssertThrowsError(try RepositoryInboxFile.addTodo("Another", in: initial)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .changed)
+        }
+        _ = try GitRunner.run(["add", "--force", "--", "INBOX.md"], at: directory)
+        XCTAssertThrowsError(try RepositoryInboxFile.addTodo("Another", in: updated)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .readOnly)
+        }
+        _ = try GitRunner.run(["rm", "--cached", "--", "INBOX.md"], at: directory)
+        let external = source + "- [ ] External edit\n"
+        try write(external)
+        XCTAssertThrowsError(try RepositoryInboxFile.undoAddition(previous: initial, current: updated)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .changed)
+        }
+        XCTAssertEqual(try Data(contentsOf: inbox), Data(external.utf8))
+        try FileManager.default.removeItem(at: inbox)
+        XCTAssertThrowsError(try RepositoryInboxFile.addTodo("New", in: initial)) {
+            XCTAssertEqual($0 as? RepositoryInboxError, .missing)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inbox.path))
+    }
+
     func testUndoRestoresUppercaseMarkerExactlyAndRejectsOtherDifferences() throws {
         let source = "# Inbox\n## Todos\n- [X] Existing\n"
         try write(source)

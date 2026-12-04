@@ -89,6 +89,8 @@ enum RepositoryProjectReferenceChecks {
                 }
             }
             for (path, _) in try CheckSupport.workflows(context) {
+                let events = WorkflowInspection.events(try context.workflowLines(path))
+                let allowsRunRef = events.contains("workflow_run") && events.isSubset(of: ["workflow_run", "workflow_dispatch"])
                 // Reusable workflow paths are repository-relative, independent of runner checkout paths.
                 for reference in try context.workflowReferences(path) where reference.hasPrefix("./") && (reference.hasSuffix(".yml") || reference.hasSuffix(".yaml")) {
                     try missing(path, reference)
@@ -102,7 +104,7 @@ enum RepositoryProjectReferenceChecks {
                     }
                     if let prefix = layouts.keys.sorted(by: { $0.count > $1.count }).first(where: { $0 == "." || normalized == $0 || normalized.hasPrefix($0 + "/") }) {
                         guard layouts[prefix] == true else {
-                            reasons.insert(path + ": Checkout repository, revision, sparse contents or conditional execution cannot be verified from local files.")
+                            reasons.insert(path + ": Checkout repository, revision, sparse contents or step condition cannot be verified from local files.")
                             return nil
                         }
                         if prefix == "." { return normalized }
@@ -120,7 +122,12 @@ enum RepositoryProjectReferenceChecks {
                         if let prefix = try? checkoutPath(step.inputs["path"] ?? ".") {
                             let remote = GitHubCI.repository(context.snapshot.remoteURL)
                             let expected = remote.map { ($0.owner + "/" + $0.name).lowercased() }
-                            layouts[prefix] = WorkflowInspection.isCurrentRepositoryCheckout(step, repository: expected)
+                            let ref = step.inputs["ref"]
+                            // The job's condition applies to checkout and its consumers alike.
+                            // Event commit selectors are checked against the local tree for this static path check.
+                            layouts[prefix] = !step.stepConditional &&
+                                WorkflowInspection.isSameRepositoryCheckout(step, repository: expected) &&
+                                (WorkflowInspection.isCurrentWorkflowRef(ref) || (allowsRunRef && isWorkflowRunRef(ref)))
                         } else { dynamicLayout = true }
                     }
                     if let reference = step.uses, reference.hasPrefix("./"), !reference.hasSuffix(".yml"), !reference.hasSuffix(".yaml"), let local = try resolve(reference) {
@@ -145,6 +152,10 @@ enum RepositoryProjectReferenceChecks {
             }, policy: policy)
             return reasons.isEmpty ? .findings(findings) : .partial(findings, reasons.sorted().joined(separator: "\n"))
         })]
+    }
+    private static func isWorkflowRunRef(_ ref: String?) -> Bool {
+        guard let ref else { return false }
+        return CheckSupport.matches(ref, #"^\$\{\{\s*github\.event\.workflow_run\.head_sha\s*\|\|\s*github\.sha\s*\}\}$"#)
     }
     private static func checkoutPath(_ path: String) throws -> String {
         guard !path.hasPrefix("/"), !path.contains("$"), !path.contains("~"), !path.contains("\\"),

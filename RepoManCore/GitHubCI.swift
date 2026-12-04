@@ -189,7 +189,8 @@ enum GitHubVault {
     static let placeholder = "repoman_github_proxy_placeholder"
     static let failure = "GitHub Agent Vault access is unavailable. Use the reviewed native session, placeholder and CA; no credential fallback was attempted."
     static let queries = Set([GitHubCI.query, GitHubRepositoryVisibility.query, GitHubTagline.query,
-                              GitHubTagline.readmeQuery, RepositoryDependabotChecks.query]
+                              GitHubTagline.readmeQuery, RepositoryDependabotChecks.query,
+                              OwnerCheckPolicy.treeQuery, OwnerCheckPolicy.blobQuery, ProductionGitHubHead.query]
                              + (1...GitHubRepositoryCountsQuery.batchSize).map { GitHubRepositoryCountsQuery.query(count: $0) })
 
     static func environment(_ source: [String: String], arguments: [String]) throws -> [String: String]? {
@@ -223,6 +224,7 @@ enum GitHubVault {
         func reject() throws -> Never { throw InspectionError.blocked(failure) }
         guard arguments.first == "api" else { try reject() }
         var endpoint: String?, host: String?, method: String?, query: String?
+        var fields: [String] = []
         var index = 1
         while index < arguments.count {
             let argument = arguments[index]
@@ -244,6 +246,7 @@ enum GitHubVault {
                         query = String(field[1])
                     } else {
                         guard CheckSupport.matches(String(field[0]), #"^(?:owner[0-9]*|name[0-9]*|ref|path|cursor)$"#) else { try reject() }
+                        fields.append(value)
                     }
                 }
                 index += 2
@@ -255,11 +258,22 @@ enum GitHubVault {
         guard host == "github.com", let endpoint else { try reject() }
         if endpoint == "graphql" {
             guard query != nil, method == nil || method == "POST" else { try reject() }
+            if query == ProductionGitHubHead.query {
+                guard fields.count == 2,
+                      fields.filter({ CheckSupport.matches($0, #"\Aowner=[A-Za-z0-9-]{1,39}\z"#) }).count == 1,
+                      fields.filter({ CheckSupport.matches($0, #"\Aname=[A-Za-z0-9_.-]{1,100}\z"#) && !["name=.", "name=.."].contains($0) }).count == 1 else { try reject() }
+            }
+            if query == OwnerCheckPolicy.treeQuery || query == OwnerCheckPolicy.blobQuery {
+                let ownerFields = fields.filter { CheckSupport.matches($0, #"\Aowner=[A-Za-z0-9-]{1,39}\z"#) }
+                let refs = fields.filter { CheckSupport.matches($0, #"\Aref=[0-9a-f]{40}:\.repoman\.json\z"#) }
+                let expectedRefs = query == OwnerCheckPolicy.blobQuery ? 1 : 0
+                guard ownerFields.count == 1, refs.count == expectedRefs, fields.count == 1 + expectedRefs else { try reject() }
+            }
         } else {
             let path = endpoint.hasPrefix("/") ? String(endpoint.dropFirst()) : endpoint
             guard query == nil, method == nil || method == "GET",
                   !arguments.contains("-f"), !arguments.contains("--raw-field"),
-                  CheckSupport.matches(path, #"^(?:repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/actions/permissions(?:/selected-actions)?)?|advisories/GHSA-[A-Za-z0-9-]+)$"#),
+                  CheckSupport.matches(path, #"\A(?:repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/actions/(?:permissions(?:/selected-actions)?|runs/[1-9][0-9]{0,17}(?:/attempts/[1-9][0-9]{0,2}/jobs)?))?|advisories/GHSA-[A-Za-z0-9-]+)\z"#),
                   !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else { try reject() }
         }
     }

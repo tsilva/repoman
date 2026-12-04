@@ -88,8 +88,12 @@ final class GitHubVaultTests: XCTestCase {
 
     func testKnownProgrammaticGraphQLQueriesRemainSupported() throws {
         for query in GitHubVault.queries {
-            let args = ["api", "graphql", "--hostname", "github.com", "-f", "query=" + query,
-                        "--raw-field", "owner=fixture", "--raw-field", "name=synthetic"]
+            var args = ["api", "graphql", "--hostname", "github.com", "-f", "query=" + query, "--raw-field", "owner=fixture"]
+            switch query {
+            case OwnerCheckPolicy.treeQuery: break
+            case OwnerCheckPolicy.blobQuery: args += ["--raw-field", "ref=\(String(repeating: "a", count: 40)):.repoman.json"]
+            default: args += ["--raw-field", "name=synthetic"]
+            }
             XCTAssertNotNil(try GitHubVault.environment(environment, arguments: args))
         }
     }

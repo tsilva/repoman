@@ -205,15 +205,11 @@ struct SettingsView: View {
             }
             settingsGroup("Google Analytics") {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Show seven-day and 30-minute active users for repositories mapped in the local GA4 configuration.")
+                    Text("The Traffic tab loads reports for the selected repository using this local GA4 configuration.")
                         .foregroundStyle(Theme.secondary)
-                    Text(RepositoryStore.analyticsConfigurationURL.abbreviatedPath)
+                    Text(WebsiteTrafficStore.analyticsConfigurationURL.abbreviatedPath)
                         .font(.system(size: 13, design: .monospaced))
                         .textSelection(.enabled)
-                    if store.analyticsConfigurationError {
-                        Text("The GA4 configuration could not be read. Check that the file is valid JSON.")
-                            .foregroundStyle(Theme.amber)
-                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(18)
@@ -349,7 +345,7 @@ private extension RepositoryCheck {
         case "git.diverged": "Your current branch and the branch it tracks (its upstream) each have commits the other is missing."
         case "git.push": "Your current branch has commits that have not been sent to the branch it tracks, usually on a remote such as GitHub."
         case "git.pull": "The branch your current branch tracks has new commits that are not yet in your local branch."
-        case "git.staleBranches": "Local branches whose latest commit is over 90 days old. Excludes main, master, and branches in use in any working folder."
+        case "git.staleBranches": "Local branches older than the configured inactivity threshold (90 days by default). Excludes main, master, and branches in use in any working folder."
         case "git.worktrees": "Additional working folders for the same repository, often used to work on different branches."
         case "git.oldStashes": "Uncommitted changes saved for later with Git stash at least 30 days ago. The age limit can be changed in .repoman.json."
         case "git.unfinishedOperation": "Git has unresolved conflicts or an unfinished merge, rebase, or similar operation, or a commit is checked out without a branch (detached HEAD)."
@@ -357,10 +353,8 @@ private extension RepositoryCheck {
         case "git.upstream": "Your current branch has no branch configured to track, or a local branch tracks a branch that can no longer be found. Applies to repositories with remotes."
         case "git.checkoutIntegrity": "A nested Git repository (submodule) is missing or at an unexpected commit, or a Git LFS file contains a placeholder instead of its actual content."
         case "files.mergeMarkers": "Git conflict markers such as <<<<<<< remain in tracked source files, indicating a merge conflict may not have been fully resolved."
-        case "files.readme": "No README was found in the repository's top-level folder to explain the project and how to use it."
-        case "files.gitignore": "No .gitignore was found in the top-level folder to tell Git which local files to leave untracked."
-        case "files.license": "No LICENSE, LICENCE, or COPYING file was found in the top-level folder to explain how others may use the project."
-        case "files.generatedTracked": "Git tracks files usually created by tools, such as dependency folders, caches, or build output."
+        case RepositoryIssueCatalog.requiredRootFilesCheckID: "Lists missing files in the repository's top-level folder using shared and repository-specific file rules."
+        case "files.generatedTracked": "Flags common generated files tracked by Git and additional paths declared in repository policy."
         case "files.secrets": "Tracked files contain patterns that look like private keys or access tokens. Checks current files, not Git history, and never displays secret values."
         case "files.oversized": "Git tracks files larger than 10 MiB, which can make the repository heavy to download. The size limit can be changed in .repoman.json."
         case "files.projectReferences": "Project or workflow settings refer to local files or folders that cannot be found, such as workspace packages, scripts, or action files."
@@ -381,10 +375,10 @@ private extension RepositoryCheck {
         case "branding.provenance": "Checks source and export SHA-256 fingerprints against the recorded ImageGen history. Missing model evidence leaves the result incomplete."
         case "docs.readmeTagline": "The marked tagline in the local README must match the tagline in .repoman.json."
         case "notebooks.hygiene": "Jupyter notebooks contain saved errors or more than 256 KiB of output by default. Enable this per repository in .repoman.json; cells are never run."
-        case "website.domains": "Flags public Vercel projects without a production tsilva.eu domain and assigned tsilva.eu domains missing from repository metadata. Requires an authenticated Vercel CLI."
-        case "website.sitemap": "Checks for a sitemap.xml on production tsilva.eu domains mapped to public GitHub repositories."
-        case "website.sitemapSubmission": "Checks whether verified production sitemap URLs are submitted under sc-domain:tsilva.eu in Google Search Console."
-        case "website.lighthouseCI": "Checks the checkout's GitHub Actions workflows for Lighthouse CI coverage of mapped production tsilva.eu sites."
+        case "website.domains": "Flags public Vercel projects without an allowed production domain and mapped domains missing from repository metadata. Requires an authenticated Vercel CLI."
+        case "website.sitemap": "Checks for a sitemap.xml on mapped production domains for public GitHub repositories."
+        case "website.sitemapSubmission": "Checks whether verified production sitemap URLs are submitted under the configured Google Search Console domain property."
+        case "website.lighthouseCI": "Checks the checkout's GitHub Actions workflows for Lighthouse CI coverage of mapped production sites."
         case "website.sentry": "Observes the live Sentry client and ordinary collection responses. SDK configuration alone, consent gates, silent clients and unavailable evidence remain incomplete. No synthetic error is sent."
         case "website.analytics": "Observes the live Google Analytics tag and ordinary collection responses. Tag configuration alone, queued beacons and consent gates remain incomplete. No synthetic event is sent."
         case "ci.failing": "Automated GitHub checks, such as builds or tests, have failed on published commits."

@@ -92,7 +92,7 @@ public enum RepositoryIssueStatus: String, CaseIterable, Sendable {
 
 /// Register another check without adding cases to the repository or issue views.
 public struct RepositoryCheck: Identifiable, Sendable {
-    public var requiresRemoteAccess: Bool { ["ci.failing", "ci.expectedChecks", "ci.allowedActions", "dependencies.releaseAge", "dependencies.vulnerabilities"].contains(id) || id.hasPrefix("github.") || id.hasPrefix("website.") }
+    public var requiresRemoteAccess: Bool { ["ci.failing", "ci.expectedChecks", "ci.allowedActions", "dependencies.releaseAge", "dependencies.vulnerabilities"].contains(id) || id.hasPrefix("github.") || id.hasPrefix("website.") || RepositoryProductionDeliveryChecks.ids.contains(id) }
     static func result(_ findings: [RepositoryFinding], for id: String, snapshot: RepositorySnapshot) -> RepositoryCheckResult {
         let comparisons: Set<String> = ["git.push", "git.pull", "git.diverged", "git.unpublishedBranches", "git.upstream"]
         guard comparisons.contains(id), snapshot.upstream != nil || snapshot.remoteURL != nil,
@@ -158,11 +158,12 @@ public struct RepositoryCheck: Identifiable, Sendable {
 
     public init(id: String, title: String, category: IssueCategory, symbol: String,
                 validityPeriod: TimeInterval = 3_600,
+                snapshotFindings: @escaping @Sendable (RepositorySnapshot) -> [RepositoryFinding] = { _ in [] },
                 evaluate: @escaping @Sendable (RepositoryInspectionContext) async throws -> RepositoryCheckResult) {
         self.id = id; self.title = title; self.category = category; self.symbol = symbol
         self.validityPeriod = validityPeriod
         self.evaluate = evaluate; usesContentCache = true; requiresExtendedInspection = true
-        detect = { _ in [] }; availability = { _ in "This detector requires extended inspection." }
+        detect = snapshotFindings; availability = { _ in "This detector requires extended inspection." }
         inspect = { context in
             switch try await evaluate(context) {
             case .findings(let findings): return findings
@@ -261,6 +262,52 @@ public struct RepositoryIssueCatalog: Sendable {
         }
     ]
 
+    static let requiredRootFilesCheckID = "files.required"
+
+    // Explicit CLI selectors keep their original scope without appearing in the catalog.
+    static let rootFileCompatibilityChecks = zip(["files.readme", "files.gitignore", "files.license"], RepositoryCheckPolicy.RequiredFile.defaults)
+        .map { id, rule in
+            check(id, "Missing \(rule.name)", .setup, "doc.badge.gearshape", inspections: ["files"]) { snapshot in
+                snapshot.rootFiles.flatMap { missingFiles(in: $0, rules: [rule]) }
+            }
+        }
+
+    private static let requiredRootFilesCheck: RepositoryCheck = {
+        let title = "Required repository files", symbol = "doc.badge.gearshape"
+        let fallback = check(requiredRootFilesCheckID, title, .setup, symbol, inspections: ["files"]) { snapshot in
+            snapshot.rootFiles.flatMap { missingFiles(in: $0, rules: RepositoryCheckPolicy.RequiredFile.defaults) }
+        }
+        return RepositoryCheck(id: requiredRootFilesCheckID, title: title, category: .setup, symbol: symbol,
+                               snapshotFindings: fallback.detect, evaluate: { context in
+            let policy = try RepositoryCheckPolicy.load(context)
+            let files = try CheckSupport.rootFiles(context)
+            guard let (evidence, severity) = missingFiles(in: files, rules: policy.requiredFiles) else { return .findings([]) }
+            let finding = CheckSupport.finding(context, requiredRootFilesCheckID, "", title, evidence, .setup, symbol, severity: severity)
+            return .findings(context.applyingExceptions([finding], policy: policy))
+        })
+    }()
+
+    private static func missingFiles(in files: [String], rules: [RepositoryCheckPolicy.RequiredFile]) -> (String, IssueSeverity)? {
+        let missing = rules.filter { !$0.isPresent(in: files) }
+        guard !missing.isEmpty else { return nil }
+        let severities = missing.map(\.severity)
+        let severity = [IssueSeverity.blocked, .attention, .information].first(where: severities.contains) ?? .information
+        return ("Missing at the repository root: \(missing.map(\.name).joined(separator: ", ")).", severity)
+    }
+
+    private static let staleBranchesCheck: RepositoryCheck = {
+        let fallback = check("git.staleBranches", "Stale branches", .git, "arrow.triangle.branch", inspections: ["branches"]) { snapshot in
+            guard !snapshot.staleBranches.isEmpty else { return nil }
+            return ("\(snapshot.staleBranches.count) local branches have been inactive for more than \(snapshot.staleBranchAgeDays) days: \(snapshot.staleBranches.joined(separator: ", ")).", .information)
+        }
+        return RepositoryCheck(id: fallback.id, title: fallback.title, category: fallback.category, symbol: fallback.symbol,
+                               snapshotFindings: fallback.detect, evaluate: { context in
+            if let reason = fallback.availability(context.snapshot) { throw InspectionError.blocked(reason) }
+            _ = try RepositoryCheckPolicy.load(context)
+            return .findings(fallback.detect(context.snapshot))
+        })
+    }()
+
     public static let standardChecks: [RepositoryCheck] = [
         check("git.changes", "Uncommitted changes", .git, "circle.fill") { s in
             guard !s.changes.isEmpty else { return nil }
@@ -278,32 +325,19 @@ public struct RepositoryIssueCatalog: Sendable {
             guard let ahead = s.ahead, let behind = s.behind, behind > 0, ahead == 0 else { return nil }
             return ("\(behind) commits are available from \(s.upstream ?? "its upstream").", .attention)
         },
-        check("git.staleBranches", "Stale branches", .git, "arrow.triangle.branch", inspections: ["branches"]) { s in
-            guard !s.staleBranches.isEmpty else { return nil }
-            return ("\(s.staleBranches.count) local branches have been inactive for 90 days: \(s.staleBranches.joined(separator: ", ")).", .information)
-        },
+        staleBranchesCheck,
         check("git.worktrees", "Linked worktrees", .git, "square.on.square", inspections: ["worktrees"]) { s in
             guard !s.worktrees.isEmpty else { return nil }
             return ("\(s.worktrees.count) additional linked worktrees: \(s.worktrees.joined(separator: ", ")).", .information)
         },
-        check("files.readme", "Missing README", .documentation, "doc.text", inspections: ["files"]) { s in
-            guard let files = s.rootFiles, !files.contains(where: isReadme) else { return nil }
-            return ("No README file was found at the repository root.", .attention)
-        },
-        check("files.gitignore", "Missing .gitignore", .setup, "doc.badge.gearshape", inspections: ["files"]) { s in
-            guard let files = s.rootFiles, !files.contains(".gitignore") else { return nil }
-            return ("No root .gitignore file was found. Review suggested rules for this project.", .information)
-        },
-        check("files.license", "Missing license file", .setup, "text.badge.checkmark", inspections: ["files"]) { s in
-            guard let files = s.rootFiles, !files.contains(where: isLicense) else { return nil }
-            return ("No LICENSE, LICENCE, or COPYING file was found. Choose a license only if you intend to license this project.", .information)
-        },
+        requiredRootFilesCheck,
 
     ] + RepositoryCIChecks.checks() + RepositoryDependencyChecks.checks() + RepositoryWorkflowChecks.checks()
         + RepositoryHygieneChecks.checks() + RepositoryBrandingChecks.checks() + RepositorySkillChecks.checks() + RepositoryMetadataChecks.checks()
         + RepositoryGitHealthChecks.checks() + RepositoryContentChecks.checks() + RepositoryLockfileChecks.checks()
         + RepositoryRuntimeChecks.checks() + RepositoryWorkflowSecurityChecks.checks() + RepositoryProjectReferenceChecks.checks()
         + RepositoryAccessChecks.checks() + RepositoryDependabotChecks.checks() + RepositorySwiftChecks.checks() + RepositoryActionsPolicyChecks.checks() + RepositoryReleaseAgeChecks.checks() + RepositoryVulnerabilityChecks.checks() + RepositoryWebsiteChecks.checks()
+        + RepositoryProductionDeliveryChecks.checks()
 
 
     public static func isReadme(_ filename: String) -> Bool {

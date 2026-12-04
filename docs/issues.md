@@ -18,6 +18,15 @@ The detail panel groups Git push/pull/divergence and upstream information in one
 
 ## Selection and freshness
 
+**Required repository files** checks the repository root against the effective
+[`requiredFiles` policy](repository-manifest.md#shared-policy). One finding lists
+every missing requirement. The built-in rules check for README, `.gitignore`, and
+a license file. A missing README needs attention. Missing `.gitignore` or
+license files alone are informational under the built-in rules. The app uses
+one toggle for the group.
+Saved preferences that disabled or ignored all three old checks in the same scope
+carry over to the new check.
+
 Results are separated into Actionable issues, Coverage limits, and Information. Each section uses a flat list, including repeated subjects and files. Informational observations do not increase actionable issue counts. There are no collapsible issue groups or group-summary views. Category order is: Git, Documentation, Repository setup, Inspection, CI. Checks retain their catalog order within a category, and instances of the same check keep their original relative order. Selecting a finding opens its complete title, subject, evidence, category and check ID. External details links and Copy maintenance task remain available. There are no selection checkboxes, repair statuses, conversation history or archive controls.
 
 The issue list is derived only from the latest checker report. A finding disappears after a fresh check confirms it is absent. Stored conversations never synthesize findings or alter issue counts. An unavailable detector gets an incomplete row rather than appearing passed. Running and queued checks remain visible while inspection is in progress; passed checks are hidden. Selection uses stable finding identities and clears when its finding or repository is no longer visible.
@@ -42,11 +51,15 @@ Build with `swift build --product repoman`, or use the CLI embedded at `RepoMan.
 
 ```sh
 repoman --list-checks
+repoman check --repo /absolute/repo --check files.required --format json
 repoman check --repo /absolute/repo --check dependencies.safeguards --check dependencies.lockfile --format json
 repoman check --repo /absolute/repo --fetch --format json
 repoman check --repo /absolute/repo --check ci.failing --remote --format text
 python3 Tools/test_cli.py .build/debug/repoman
 ```
+
+The previous `files.readme`, `files.gitignore`, and `files.license` IDs still
+work as explicit CLI selectors for their original individual files.
 
 `--repo` must identify one Git working-tree root. Repeat `--check` to select checks, or omit it for the catalog. Local mode omits remote checks and includes `skipped` entries with reasons; explicitly requesting a remote check without `--remote` is an error. `--remote` enables read-only GitHub reads through the existing `gh` login, Vercel domain inventory through the existing Vercel CLI login, passive website visits and anonymous public-registry and OSV advisory requests, without fetching Git refs. `--fetch` separately opts into the same bounded fetch used by the app: all configured remotes (at most 16), remote-tracking branch refs only, with pruning, no tags or submodule recursion and a 45-second total deadline. It does not merge, pull, push, change branches, index or working files, or run Git hooks. Git push/pull, divergence, unpublished-branch and upstream checks remain incomplete unless this run successfully refreshes every remote and that observation is less than five minutes old. A failed refresh retains local results, explicitly reports the failure without provider output, and keeps comparisons provisional. External pulls and FETCH_HEAD timestamps are not trusted as proof that every remote was refreshed. Without a successful `--fetch`, local-ref findings are labelled provisional and informational, even with `--remote`, which does not fetch. Aligned local refs cannot establish remote health. Dashboard ahead/behind counts show `?` when provisional. JSON and common TOML/INI/YAML configuration parses and typed workflow lines/steps/references share a per-inspection cache, including parse failures. Entries are keyed by path and parser options, bounded to 256 entries and 64 MiB of charged source, and never persisted or shared between repositories. Unsupported syntax retains incomplete coverage. No project scripts, installs, hooks or model requests run. Website checks alone may visit mapped production sites in an isolated native probe without changing consent or sending synthetic events. Git optional index writes and fsmonitor are disabled.
 

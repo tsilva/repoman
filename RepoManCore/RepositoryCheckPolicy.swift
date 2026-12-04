@@ -8,6 +8,107 @@ struct RepositoryCheckPolicy: Decodable, Sendable {
     var maximumTrackedFileBytes = 10_485_760
     var notebooks = NotebookPolicy()
     var ci = CIPolicy()
+    var requiredFiles = RequiredFile.defaults
+    var staleBranchAgeDays = Self.defaultStaleBranchAgeDays
+    var generatedFilePaths: [String] = []
+    var websitePolicy = WebsitePolicy()
+    var privateNamePrefixes: [String] = []
+
+    static let defaultStaleBranchAgeDays = 90
+
+    struct WebsitePolicy: Decodable, Sendable {
+        var allowedDomains: [String] = []
+        var searchConsoleProperty: String?
+        var telemetryDefaults: [String: WebsiteDomains.TelemetryPolicy.Expectation] = [:]
+
+        enum CodingKeys: String, CodingKey, CaseIterable { case allowedDomains, searchConsoleProperty, telemetryDefaults }
+        init() {}
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            allowedDomains = try values.decodeIfPresent([String].self, forKey: .allowedDomains) ?? []
+            searchConsoleProperty = try values.decodeIfPresent(String.self, forKey: .searchConsoleProperty)
+            if values.contains(.telemetryDefaults) {
+                telemetryDefaults = try values.decode([String: WebsiteDomains.TelemetryPolicy.Expectation].self, forKey: .telemetryDefaults)
+            }
+        }
+
+        func telemetryDefault(for service: String, path: String = "/") -> WebsiteDomains.TelemetryPolicy {
+            let expectation = telemetryDefaults[service] ?? .required
+            let reason = expectation == .required ? nil : "Inherited default in websitePolicy.telemetryDefaults."
+            return .init(expectation: expectation, path: path, exceptionReason: reason)
+        }
+
+        func permitsDomain(_ host: String) -> Bool {
+            WebsiteDomains.validProductionHost(host) && (allowedDomains.isEmpty || allowedDomains.contains { Self.matches(host, under: $0) })
+        }
+
+        static func matches(_ host: String, under apex: String) -> Bool {
+            host == apex || host.hasSuffix("." + apex)
+        }
+
+        static func propertyDomain(_ property: String) -> String? {
+            let prefix = "sc-domain:"
+            guard property.hasPrefix(prefix) else { return nil }
+            let domain = String(property.dropFirst(prefix.count))
+            return WebsiteDomains.validProductionHost(domain) ? domain : nil
+        }
+    }
+
+    struct RequiredFile: Decodable, Sendable {
+        let name: String
+        let names: [String]
+        let severity: IssueSeverity
+        let caseInsensitive: Bool
+        let allowExtensions: Bool
+
+        init(name: String, names: [String], severity: IssueSeverity, caseInsensitive: Bool = false, allowExtensions: Bool = false) {
+            self.name = name; self.names = names; self.severity = severity
+            self.caseInsensitive = caseInsensitive; self.allowExtensions = allowExtensions
+        }
+
+        enum CodingKeys: String, CodingKey, CaseIterable { case name, names, severity, caseInsensitive, allowExtensions }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            self.init(name: try values.decode(String.self, forKey: .name), names: try values.decode([String].self, forKey: .names),
+                      severity: try values.decodeIfPresent(IssueSeverity.self, forKey: .severity) ?? .attention,
+                      caseInsensitive: try values.decodeIfPresent(Bool.self, forKey: .caseInsensitive) ?? false,
+                      allowExtensions: try values.decodeIfPresent(Bool.self, forKey: .allowExtensions) ?? false)
+        }
+
+        static let defaults: [Self] = [
+            .init(name: "README", names: ["README", "README.md", "README.markdown", "README.rst", "README.txt", "README.adoc"],
+                  severity: .attention, caseInsensitive: true),
+            .init(name: ".gitignore", names: [".gitignore"], severity: .information),
+            .init(name: "LICENSE", names: ["LICENSE", "LICENCE", "COPYING"], severity: .information,
+                  caseInsensitive: true, allowExtensions: true)
+        ]
+
+        func isPresent(in files: [String]) -> Bool {
+            let accepted = caseInsensitive ? names.map { $0.lowercased() } : names
+            return files.contains { file in
+                let candidate = caseInsensitive ? file.lowercased() : file
+                return accepted.contains { candidate == $0 || (allowExtensions && candidate.hasPrefix($0 + ".")) }
+            }
+        }
+
+        func isValid() -> Bool {
+            func isFilename(_ name: String) -> Bool {
+                name != "." && name != ".." && CheckSupport.matches(name, #"\A[A-Za-z0-9_.-]{1,128}\z"#)
+            }
+            return isFilename(name) && (1...32).contains(names.count) && names.allSatisfy(isFilename)
+        }
+    }
+
+    static let inheritedSettings = [
+        "files.required": ["requiredFiles"], "git.oldStashes": ["stashAgeDays"],
+        "files.oversized": ["maximumTrackedFileBytes"], "notebooks.hygiene": ["notebooks"],
+        "ci.coverage": ["ci", "components"], "ci.expectedChecks": ["ci", "expectedChecks"],
+        "git.staleBranches": ["staleBranchAgeDays"], "files.generatedTracked": ["generatedFilePaths"],
+        "website.domains": ["websitePolicy", "allowedDomains"], "website.sentry": ["websitePolicy", "allowedDomains"],
+        "website.analytics": ["websitePolicy", "allowedDomains"], "website.sitemap": ["websitePolicy", "allowedDomains"],
+        "website.lighthouseCI": ["websitePolicy", "allowedDomains"], "website.sitemapSubmission": ["websitePolicy"],
+        "github.privateVisibility": ["privateNamePrefixes"]
+    ]
 
     struct CIPolicy: Decodable, Sendable {
         struct Component: Decodable, Sendable {
@@ -22,6 +123,31 @@ struct RepositoryCheckPolicy: Decodable, Sendable {
                 path = (raw as NSString).standardizingPath
                 ecosystem = try c.decodeIfPresent(String.self, forKey: .ecosystem) ?? "generic"
                 requires = try c.decodeIfPresent([String].self, forKey: .requires) ?? ["any"]
+            }
+        }
+        struct Command: Decodable, Sendable {
+            let id: String
+            let arguments: [String]
+            let workingDirectory: String
+
+            enum CodingKeys: String, CodingKey, CaseIterable { case id, command, workingDirectory }
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                let id = try values.decode(String.self, forKey: .id)
+                let command = try values.decode(String.self, forKey: .command)
+                let directory = try values.decodeIfPresent(String.self, forKey: .workingDirectory) ?? "."
+                guard CheckSupport.matches(id, #"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z"#),
+                      command.utf8.count <= 512, let arguments = WorkflowCoverage.literalCommand(command),
+                      directory.utf8.count <= 240,
+                      !directory.split(separator: "/").contains(".."),
+                      !directory.contains(where: { $0.isNewline || $0 == "\\" }),
+                      let normalizedDirectory = WorkflowCoverage.normalizedDirectory(directory) else {
+                    throw InspectionError.blocked("Invalid CI command declaration. Use an ID, a literal command and a repository-relative working directory.")
+                }
+                self.id = id
+                self.arguments = arguments
+                workingDirectory = normalizedDirectory
             }
         }
         struct ExpectedCheck: Decodable, Sendable {
@@ -40,16 +166,23 @@ struct RepositoryCheckPolicy: Decodable, Sendable {
                 acceptedConclusions = try c.decodeIfPresent([String].self, forKey: .acceptedConclusions) ?? ["SUCCESS"]
             }
         }
+        var commands: [Command]?
         var components: [Component]?
         var expectedChecks: [ExpectedCheck] = []
-        enum CodingKeys: String, CodingKey { case components, expectedChecks }
+        enum CodingKeys: String, CodingKey { case commands, components, expectedChecks }
         init() {}
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
+            if c.contains(.commands) { commands = try c.decode([Command].self, forKey: .commands) }
             components = try c.decodeIfPresent([Component].self, forKey: .components)
             expectedChecks = try c.decodeIfPresent([ExpectedCheck].self, forKey: .expectedChecks) ?? []
         }
         func validate() throws {
+            if let commands {
+                guard (1...64).contains(commands.count), Set(commands.map(\.id)).count == commands.count else {
+                    throw InspectionError.blocked("Declare 1 to 64 CI commands with unique IDs.")
+                }
+            }
             let kinds: Set<String> = ["any", "test", "build", "lint", "typecheck"]
             guard expectedChecks.count <= 64, components.map({ !$0.isEmpty && $0.count <= 64 }) ?? true,
                   components?.allSatisfy({ !$0.path.isEmpty && !$0.path.hasPrefix("/") && !$0.path.split(separator: "/").contains("..") && !$0.path.contains(where: { "$*?\\{}~".contains($0) }) && ["generic", "python", "javascript", "swift"].contains($0.ecosystem) && !$0.requires.isEmpty && Set($0.requires).isSubset(of: kinds) }) ?? true,
@@ -73,7 +206,10 @@ struct RepositoryCheckPolicy: Decodable, Sendable {
             maximumOutputBytes = try c.decodeIfPresent(Int.self, forKey: .maximumOutputBytes) ?? 262_144
         }
     }
-    enum CodingKeys: String, CodingKey { case version, exceptions, stashAgeDays, maximumTrackedFileBytes, notebooks, ci }
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case version, exceptions, stashAgeDays, maximumTrackedFileBytes, notebooks, ci, requiredFiles
+        case staleBranchAgeDays, generatedFilePaths, websitePolicy, privateNamePrefixes
+    }
     init() {}
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -83,29 +219,210 @@ struct RepositoryCheckPolicy: Decodable, Sendable {
         maximumTrackedFileBytes = try c.decodeIfPresent(Int.self, forKey: .maximumTrackedFileBytes) ?? 10_485_760
         notebooks = try c.decodeIfPresent(NotebookPolicy.self, forKey: .notebooks) ?? NotebookPolicy()
         ci = try c.decodeIfPresent(CIPolicy.self, forKey: .ci) ?? CIPolicy()
+        if c.contains(.requiredFiles) { requiredFiles = try c.decode([RequiredFile].self, forKey: .requiredFiles) }
+        staleBranchAgeDays = try c.decodeIfPresent(Int.self, forKey: .staleBranchAgeDays) ?? Self.defaultStaleBranchAgeDays
+        generatedFilePaths = try c.decodeIfPresent([String].self, forKey: .generatedFilePaths) ?? []
+        websitePolicy = try c.decodeIfPresent(WebsitePolicy.self, forKey: .websitePolicy) ?? WebsitePolicy()
+        if c.contains(.privateNamePrefixes) {
+            privateNamePrefixes = try c.decode([String].self, forKey: .privateNamePrefixes).map { $0.lowercased() }
+        }
     }
     static func load(_ context: RepositoryInspectionContext) throws -> Self {
-        guard try context.exists(".repoman.json") else { return Self() }
-        let data = Data(try context.readText(".repoman.json").utf8)
-        let object = try RepoManManifest.object(context)
-        guard Set(object.keys).isSubset(of: ["version", "exceptions", "stashAgeDays", "maximumTrackedFileBytes", "notebooks", "ci", "short-name", "tagline", "github-url", "vercel-project-id", "websites"]),
-              (object["notebooks"] as? [String: Any]).map({ Set($0.keys).isSubset(of: ["enabled", "maximumOutputBytes"]) }) ?? true else {
+        let local = try RepoManManifest.object(context)
+        guard let shared = context.ownerPolicy?.data else { return try decode(local) }
+        let keys = Set(inheritedSettings.values.compactMap(\.first))
+        let defaults = try RepoManManifest.object(shared).filter { keys.contains($0.key) }
+        var policy = try decode(overlay(defaults, with: local))
+        if let inherited = defaults[CodingKeys.privateNamePrefixes.rawValue] as? [String] {
+            policy.privateNamePrefixes = Set(policy.privateNamePrefixes + inherited.map { $0.lowercased() }).sorted()
+        }
+        return policy
+    }
+
+    func matchingPrivateNamePrefix(_ name: String) -> String? {
+        let name = name.lowercased()
+        return (["private-"] + privateNamePrefixes).first { name.hasPrefix($0) }
+    }
+
+    private static func overlay(_ defaults: [String: Any], with overrides: [String: Any]) -> [String: Any] {
+        defaults.merging(overrides) { base, local in
+            guard let inherited = base as? [String: Any], let override = local as? [String: Any] else { return local }
+            return overlay(inherited, with: override)
+        }
+    }
+
+    static func decode(_ object: [String: Any]) throws -> Self {
+        let allowed = Set(CodingKeys.allCases.map(\.rawValue) + ["short-name", "tagline", "github-url", "vercel-project-id", "websites", "productionVariableExceptions"])
+        guard Set(object.keys).isSubset(of: allowed),
+              (object["websitePolicy"] as? [String: Any]).map({ Set($0.keys).isSubset(of: WebsitePolicy.CodingKeys.allCases.map(\.rawValue)) }) ?? true,
+              (object["notebooks"] as? [String: Any]).map({ Set($0.keys).isSubset(of: ["enabled", "maximumOutputBytes"]) }) ?? true,
+              (object["requiredFiles"] as? [[String: Any]])?.allSatisfy({ Set($0.keys).isSubset(of: RequiredFile.CodingKeys.allCases.map(\.rawValue)) }) ?? true else {
             throw InspectionError.blocked("Unsupported .repoman.json fields.")
         }
         if let ci = object["ci"] as? [String: Any] {
-            guard Set(ci.keys).isSubset(of: ["components", "expectedChecks"]),
+            guard Set(ci.keys).isSubset(of: ["commands", "components", "expectedChecks"]),
+                  (ci["commands"] as? [[String: Any]])?.allSatisfy({ Set($0.keys).isSubset(of: CIPolicy.Command.CodingKeys.allCases.map(\.rawValue)) }) ?? true,
                   (ci["components"] as? [[String: Any]])?.allSatisfy({ Set($0.keys).isSubset(of: ["path", "ecosystem", "requires"]) }) ?? true,
                   (ci["expectedChecks"] as? [[String: Any]])?.allSatisfy({ Set($0.keys).isSubset(of: ["name", "workflow", "event", "app", "acceptedConclusions"]) }) ?? true else { throw InspectionError.blocked("Unsupported CI policy fields.") }
         }
-        let policy = try JSONDecoder().decode(Self.self, from: data)
-        guard policy.version == 1, (1...3650).contains(policy.stashAgeDays),
+        let policy = try JSONDecoder().decode(Self.self, from: JSONSerialization.data(withJSONObject: object))
+        guard policy.version == 1, (1...3650).contains(policy.stashAgeDays), (1...3650).contains(policy.staleBranchAgeDays),
               (1024...1_073_741_824).contains(policy.maximumTrackedFileBytes),
               (1024...8_388_608).contains(policy.notebooks.maximumOutputBytes),
               policy.exceptions.values.allSatisfy({ $0.values.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }) else {
             throw InspectionError.blocked("Invalid .repoman.json version, threshold, or exception reason.")
         }
+        guard policy.requiredFiles.count <= 64, policy.requiredFiles.allSatisfy({ $0.isValid() }),
+              Set(policy.requiredFiles.map { $0.name.lowercased() }).count == policy.requiredFiles.count else {
+            throw InspectionError.blocked("Invalid or duplicate requiredFiles rules in .repoman.json.")
+        }
+        guard policy.generatedFilePaths.count <= 64, Set(policy.generatedFilePaths).count == policy.generatedFilePaths.count,
+              policy.generatedFilePaths.allSatisfy({ path in
+                  path.utf8.count <= 240 && path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+                      $0 != "." && $0 != ".." && $0.lowercased() != ".git" && CheckSupport.matches(String($0), #"\A[A-Za-z0-9_.-]+\z"#)
+                  }
+              }) else { throw InspectionError.blocked("Invalid generatedFilePaths. Use unique literal repository-relative paths.") }
+        let website = policy.websitePolicy
+        guard website.allowedDomains.count <= 16, Set(website.allowedDomains).count == website.allowedDomains.count,
+              website.allowedDomains.allSatisfy(WebsiteDomains.validProductionHost),
+              website.searchConsoleProperty.map({ WebsitePolicy.propertyDomain($0) != nil }) ?? true else {
+            throw InspectionError.blocked("Invalid websitePolicy. Use bare public domains and an sc-domain Search Console property.")
+        }
+        guard Set(website.telemetryDefaults.keys).isSubset(of: ["ga4", "sentry"]) else {
+            throw InspectionError.blocked("Invalid websitePolicy.telemetryDefaults. Use ga4 or sentry.")
+        }
+        guard policy.privateNamePrefixes.count <= 32, Set(policy.privateNamePrefixes).count == policy.privateNamePrefixes.count,
+              policy.privateNamePrefixes.allSatisfy({ CheckSupport.matches($0, #"\A[a-z0-9][a-z0-9_.-]{0,63}\z"#) }) else {
+            throw InspectionError.blocked("Invalid privateNamePrefixes. Use unique literal repository-name prefixes.")
+        }
         try policy.ci.validate()
         return policy
+    }
+}
+
+enum OwnerCheckPolicy: Sendable {
+    case available(Data, String)
+    case absent(String)
+    case skipped(String)
+    case unavailable(String)
+
+    var data: Data? {
+        if case .available(let data, _) = self { return data }
+        return nil
+    }
+
+    static func resolve(_ snapshot: RepositorySnapshot, remote: Bool) -> Self? {
+        guard let repository = GitHubCI.repository(snapshot.remoteURL), repository.name.lowercased() != ".github" else { return nil }
+        let label = repository.owner + "/.github"
+        do {
+            return try remote ? published(owner: repository.owner) : sibling(of: snapshot.url, owner: repository.owner)
+        } catch {
+            return .unavailable("Could not verify the shared .repoman.json in \(label). Check its availability and manifest validity.")
+        }
+    }
+
+    static func validated(_ data: Data, source: String) throws -> Self {
+        _ = try RepositoryCheckPolicy.decode(RepoManManifest.object(data))
+        return .available(data, source)
+    }
+
+    private static func sibling(of checkout: URL, owner: String) throws -> Self {
+        let shared = checkout.standardizedFileURL.resolvingSymlinksInPath().deletingLastPathComponent()
+            .appendingPathComponent(".github", isDirectory: true)
+        guard shared.resolvingSymlinksInPath().path == shared.path,
+              FileManager.default.fileExists(atPath: shared.appendingPathComponent(".git").path) else {
+            return .skipped("No verified sibling .github checkout. Use --remote to read the owner's published policy.")
+        }
+        let root = URL(fileURLWithPath: try GitRunner.text(["rev-parse", "--show-toplevel"], at: shared, timeout: 3), isDirectory: true)
+        let origin = try GitRunner.text(["config", "--local", "--get", "remote.origin.url"], at: shared, timeout: 3)
+        guard root.standardizedFileURL.resolvingSymlinksInPath().path == shared.path,
+              let repository = GitHubCI.repository(origin), repository.name.lowercased() == ".github",
+              repository.owner.lowercased() == owner.lowercased() else {
+            return .skipped("The sibling .github checkout does not match the GitHub owner. Use --remote to read published policy.")
+        }
+        let snapshot = RepositorySnapshot(url: shared, name: ".github", branch: "", upstream: nil, remoteURL: origin,
+            ahead: nil, behind: nil, changes: [], staleBranches: [], worktrees: [], commits: [])
+        let context = RepositoryInspectionContext(snapshot: snapshot)
+        let source = "\(owner)/.github local working tree"
+        guard try context.exists(RepoManManifest.path) else { return .absent("No shared .repoman.json in the \(source).") }
+        return try validated(context.readRegularFile(RepoManManifest.path, maximumBytes: 65_536, allowEmpty: false), source: source)
+    }
+
+    func coverage(for checkIDs: [String], local: [String: Any]) -> RepositoryCheckReport.Coverage {
+        let status: String, reason: String, affected: [String]
+        switch self {
+        case .available(_, let source):
+            status = "passed"; reason = "Shared .repoman.json read from \(source). Repository settings override shared policy."; affected = []
+        case .absent(let detail): status = "not_applicable"; reason = detail; affected = []
+        case .skipped(let detail): status = "skipped"; reason = detail; affected = []
+        case .unavailable(let detail):
+            affected = checkIDs.filter { id in
+                if id == "github.privateVisibility" { return true }
+                guard let path = RepositoryCheckPolicy.inheritedSettings[id], let value = local[path[0]] else { return true }
+                if let nested = value as? [String: Any] {
+                    if id == "ci.coverage", nested["commands"] != nil { return false }
+                    if id == "website.analytics" || id == "website.sentry" {
+                        let service = id == "website.analytics" ? "ga4" : "sentry"
+                        let defaults = nested["telemetryDefaults"] as? [String: Any]
+                        return nested["allowedDomains"] == nil || defaults?[service] == nil
+                    }
+                    if let key = path.dropFirst().first { return nested[key] == nil }
+                    if id == "notebooks.hygiene" { return nested["enabled"] == nil || nested["maximumOutputBytes"] == nil }
+                    if id == "website.sitemapSubmission" { return nested["allowedDomains"] == nil || nested["searchConsoleProperty"] == nil }
+                }
+                return false
+            }
+            status = affected.isEmpty ? "skipped" : "incomplete"; reason = detail
+        }
+        return .init(id: "sharedPolicy", status: status, reason: reason, affectedCheckIDs: affected)
+    }
+
+    // Pin the blob read to the default-branch commit used for existence and file-mode checks.
+    static let treeQuery = """
+    query($owner: String!) {
+      repository(owner: $owner, name: ".github") {
+        nameWithOwner isArchived
+        defaultBranchRef { target { ... on Commit { oid tree { entries { name mode } } } } }
+      }
+    }
+    """
+    static let blobQuery = """
+    query($owner: String!, $ref: String!) {
+      repository(owner: $owner, name: ".github") {
+        object(expression: $ref) { ... on Blob { text byteSize isBinary } }
+      }
+    }
+    """
+    static func published(owner: String, run: ([String]) throws -> Data = { try GitHubCLI.run($0) }) throws -> Self {
+        func repository(_ query: String, extra: [String] = []) throws -> [String: Any] {
+            let data = try run(["api", "graphql", "--hostname", "github.com", "--raw-field", "owner=" + owner,
+                                "--raw-field", "query=" + query] + extra)
+            guard let payload = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  ((payload["errors"] as? [Any]) ?? []).isEmpty,
+                  let result = (payload["data"] as? [String: Any])?["repository"] as? [String: Any] else {
+                throw InspectionError.blocked("GitHub did not return a readable owner policy repository.")
+            }
+            return result
+        }
+        let tree = try repository(treeQuery)
+        guard (tree["nameWithOwner"] as? String)?.lowercased() == owner.lowercased() + "/.github", tree["isArchived"] as? Bool == false else {
+            throw InspectionError.blocked("GitHub did not return the active owner policy repository.")
+        }
+        guard let target = (tree["defaultBranchRef"] as? [String: Any])?["target"] as? [String: Any],
+              let sha = target["oid"] as? String, CheckSupport.matches(sha, #"\A[0-9a-f]{40}\z"#),
+              let entries = (target["tree"] as? [String: Any])?["entries"] as? [[String: Any]], entries.count <= 200 else {
+            throw InspectionError.blocked("GitHub did not return a bounded owner policy tree.")
+        }
+        let source = "\(owner)/.github@\(sha)"
+        let manifests = entries.filter { $0["name"] as? String == RepoManManifest.path }
+        guard !manifests.isEmpty else { return .absent("No shared .repoman.json in \(source).") }
+        guard manifests.count == 1, let mode = manifests[0]["mode"] as? Int, [0o100644, 0o100755].contains(mode),
+              let blob = try repository(blobQuery, extra: ["--raw-field", "ref=\(sha):\(RepoManManifest.path)"])["object"] as? [String: Any],
+              blob["isBinary"] as? Bool == false, let text = blob["text"] as? String,
+              let size = blob["byteSize"] as? Int, (1...65_536).contains(size), text.utf8.count == size else {
+            throw InspectionError.blocked("The shared .repoman.json is unreadable or is not a bounded regular UTF-8 file.")
+        }
+        return try validated(Data(text.utf8), source: source)
     }
 }
 

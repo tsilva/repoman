@@ -3,13 +3,12 @@ import Foundation
 
 @MainActor
 final class WebsiteTrafficStore: ObservableObject {
-    enum Scope: Equatable {
-        case all
-        case repository(String?)
-    }
-    @Published var scope: Scope
+    static let analyticsConfigurationURL = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/RepoMan/analytics.json")
+
+    @Published var repository: String?
     @Published var period: WebsiteTrafficPeriod = .month
-    @Published private(set) var sites: [WebsiteTrafficSite] = []
+    @Published private var sitesByRepository: [String: [WebsiteTrafficSite]] = [:]
     @Published private(set) var isRefreshing = false
     @Published private(set) var configurationMessage: String?
     @Published private var cache: [CacheKey: Entry] = [:]
@@ -24,18 +23,16 @@ final class WebsiteTrafficStore: ObservableObject {
     private var nextConfigurationRead = Date.distantPast
     private let configurationURL: URL
 
-    init(configurationURL: URL? = nil, scope: Scope = .all) {
-        self.configurationURL = configurationURL ?? RepositoryStore.analyticsConfigurationURL
-        self.scope = scope
+    private var refreshTask: Task<Void, Never>?
+
+    init(configurationURL: URL? = nil, repository: String? = nil) {
+        self.configurationURL = configurationURL ?? Self.analyticsConfigurationURL
+        self.repository = repository
     }
 
     var visibleSites: [WebsiteTrafficSite] {
-        switch scope {
-        case .all: return sites
-        case .repository(let repository):
-            guard let repository else { return [] }
-            return sites.filter { $0.repository.components(separatedBy: ", ").contains(repository) }
-        }
+        guard let repository else { return [] }
+        return sitesByRepository[repository] ?? []
     }
 
     func report(for site: WebsiteTrafficSite) -> WebsiteTrafficReport? {
@@ -94,7 +91,30 @@ final class WebsiteTrafficStore: ObservableObject {
     }
 
     func refresh(demo: Bool, force: Bool = false) async {
-        guard !isRefreshing else { return }
+        guard let repository, !Task.isCancelled else { return }
+        let selectedPeriod = period
+        let previous = refreshTask
+        previous?.cancel()
+        // Let cancelled readers finish before launching another batch.
+        let task = Task {
+            await previous?.value
+            guard !Task.isCancelled, self.repository == repository, period == selectedPeriod else { return }
+            await loadSelectedRepository(repository, period: selectedPeriod, demo: demo, force: force)
+        }
+        refreshTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func cancelRefresh() {
+        refreshTask?.cancel()
+    }
+
+    private func loadSelectedRepository(_ repository: String, period selectedPeriod: WebsiteTrafficPeriod,
+                                        demo: Bool, force: Bool) async {
         if demo {
             loadDemo()
             return
@@ -104,30 +124,35 @@ final class WebsiteTrafficStore: ObservableObject {
             loadingQueries.removeAll()
             isRefreshing = false
         }
-        let selectedPeriod = period
         if force || !configured || Date() >= nextConfigurationRead {
             let configurationURL = self.configurationURL
             let result = await Task.detached(priority: .utility) {
                 Result { try GA4TrafficConfiguration.load(from: configurationURL) }
             }.value
+            guard !Task.isCancelled, self.repository == repository, period == selectedPeriod else { return }
             switch result {
             case .success(let configuration):
-                sites = configuration.map(WebsiteTrafficSite.sites(in:)) ?? []
+                sitesByRepository = configuration.map { configuration in
+                    Dictionary(uniqueKeysWithValues: configuration.repositories.keys.map { key in
+                        (key, WebsiteTrafficSite.sites(in: configuration, repository: key))
+                    })
+                } ?? [:]
                 configurationMessage = configuration == nil
                     ? "Configure the approved GA4 reader and production hostnames in analytics.json to show website traffic."
-                    : (sites.isEmpty ? "No website bindings are configured in analytics.json." : nil)
-                let queries = Set(sites.compactMap(\.query))
+                    : (sitesByRepository.isEmpty ? "No website bindings are configured in analytics.json." : nil)
+                let queries = Set(sitesByRepository.values.flatMap { $0.compactMap(\.query) })
                 cache = cache.filter { queries.contains($0.key.query) }
             case .failure:
-                sites = []
+                sitesByRepository = [:]
                 cache = [:]
                 configurationMessage = "The analytics configuration could not be read. Check the local analytics.json file."
             }
             configured = true
             nextConfigurationRead = Date().addingTimeInterval(60)
         }
+        guard !Task.isCancelled, self.repository == repository, period == selectedPeriod else { return }
         let now = Date()
-        let due = sites.compactMap(\.query).filter {
+        let due = (sitesByRepository[repository] ?? []).compactMap(\.query).filter {
             force || (cache[CacheKey(query: $0, period: selectedPeriod)]?.retryAt ?? .distantPast) <= now
         }
         await withTaskGroup(of: (WebsiteTrafficQuery, WebsiteTrafficReport?).self) { group in
@@ -139,7 +164,7 @@ final class WebsiteTrafficStore: ObservableObject {
             }
             for await (query, report) in group {
                 loadingQueries.remove(CacheKey(query: query, period: selectedPeriod))
-                guard !Task.isCancelled, period == selectedPeriod else { group.cancelAll(); continue }
+                guard !Task.isCancelled, self.repository == repository, period == selectedPeriod else { group.cancelAll(); continue }
                 let key = CacheKey(query: query, period: selectedPeriod)
                 cache[key] = Entry(report: report ?? cache[key]?.report, failed: report == nil,
                                    retryAt: Date().addingTimeInterval(report == nil ? 300 : 3600))
@@ -157,10 +182,11 @@ final class WebsiteTrafficStore: ObservableObject {
         let previous = [10064, 4612, 3794, 2516, 1534, 897, 0, 0]
         let users = [6842, 3126, 2087, 1412, 986, 804, 0, 0]
         let engagement = [0.682, 0.618, 0.741, 0.593, 0.546, 0.482, 0, 0]
-        sites = names.map {
+        let sites: [WebsiteTrafficSite] = names.map {
             WebsiteTrafficSite(repository: "tsilva/\($0)", hostname: "\($0).tsilva.eu",
                                query: WebsiteTrafficQuery(reader: "/demo", propertyId: "1", hostname: "\($0).tsilva.eu"))
         }
+        sitesByRepository = Dictionary(grouping: sites, by: \.repository)
         let zone = TimeZone(identifier: "Europe/Lisbon")!
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = zone
@@ -168,7 +194,7 @@ final class WebsiteTrafficStore: ObservableObject {
         formatter.timeZone = zone
         formatter.dateFormat = "yyyyMMdd"
         for (index, site) in sites.enumerated() {
-            guard index != 7, let query = site.query else { continue }
+            guard site.repository == repository, index != 7, let query = site.query else { continue }
             func days(total: Int, offset: Int) -> [WebsiteTrafficDay] {
                 let weights = (0..<period.rawValue).map { day in
                     1 + sin(Double(day) * 0.32 + Double(index) * 0.7) * 0.25

@@ -105,6 +105,54 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
         XCTAssertTrue(report.unavailableChecks.isEmpty)
     }
 
+    func testLighthouseNodeScriptCoversItsProductionTargetAfterDeployment() async throws {
+        _ = try GitRunner.run(["init", "-b", "main"], at: root)
+        let id = "website.lighthouseCI"
+        let projects = [WebsiteProject(id: "prj_site", repository: "fixture/site",
+                                       domains: ["site.tsilva.eu", "other.tsilva.eu"])]
+        let catalog = RepositoryIssueCatalog(checks: RepositoryWebsiteChecks.checks(load: nil, inventory: { projects }).filter { $0.id == id })
+        let workflow = """
+        name: Lighthouse CI
+        on:
+          workflow_run:
+            workflows: ["Production delivery"]
+            types: [completed]
+          workflow_dispatch:
+        jobs:
+          audit:
+            if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+            steps:
+              - run: node scripts/lighthouse-ci.mjs
+                env:
+                  LIGHTHOUSE_URL: https://site.tsilva.eu/
+        """
+        let script = """
+        export async function runAudit() {
+          const url = auditUrl(process.env.LIGHTHOUSE_URL || "https://site.tsilva.eu/");
+          const lighthouse = (await import("lighthouse")).default;
+          const result = await lighthouse(url, { port: chrome.port }, config);
+        }
+        if (process.argv[1]) await runAudit();
+        """
+        try write(".github/workflows/lighthouse-ci.yml", workflow)
+        try write("scripts/lighthouse-ci.mjs", "console.log(process.env.LIGHTHOUSE_URL);")
+        _ = try GitRunner.run(["add", "scripts/lighthouse-ci.mjs"], at: root)
+        let nameOnly = await catalog.inspect(snapshot())
+        XCTAssertEqual(nameOnly.findings().map(\.subject), ["other.tsilva.eu", "site.tsilva.eu"])
+        try write("scripts/lighthouse-ci.mjs", "/*\n" + script + "\n*/")
+        let commentedOut = await catalog.inspect(snapshot())
+        XCTAssertEqual(commentedOut.findings().map(\.subject), ["other.tsilva.eu", "site.tsilva.eu"])
+        try write("scripts/lighthouse-ci.mjs", script)
+        let covered = await catalog.inspect(snapshot())
+        XCTAssertEqual(covered.findings().map(\.subject), ["other.tsilva.eu"])
+        XCTAssertTrue(covered.unavailableChecks.isEmpty)
+
+        try write(".github/workflows/lighthouse-ci.yml", workflow.replacingOccurrences(of: "https://site.tsilva.eu/", with: "${{ vars.AUDIT_URL }}"))
+        let dynamic = await catalog.inspect(snapshot())
+        XCTAssertTrue(dynamic.findings().isEmpty)
+        XCTAssertNotNil(dynamic.unavailableChecks[id])
+    }
+
     func testLighthouseLocalBuildAndUnsupportedTargetsKeepCorrectCoverage() async throws {
         let id = "website.lighthouseCI", projects = projects
         let checks = RepositoryWebsiteChecks.checks(load: nil, inventory: { projects }).filter { $0.id == id }
@@ -142,6 +190,7 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
     }
 
     func testSearchConsoleUsesOneInventoryPerRefreshAndChecksCanonicalURLs() async throws {
+        try write(".repoman.json", #"{"websitePolicy":{"allowedDomains":["tsilva.eu"],"searchConsoleProperty":"sc-domain:tsilva.eu"}}"#)
         let calls = Calls(), id = "website.sitemapSubmission"
         let projects = [WebsiteProject(id: "prj_site", repository: "fixture/site",
                                        domains: ["alias.tsilva.eu", "site.tsilva.eu", "missing.tsilva.eu", "offline.tsilva.eu"])]
@@ -149,7 +198,8 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
             if host == "offline.tsilva.eu" { return WebsiteProbe(status: 404) }
             let canonical = host == "alias.tsilva.eu" ? "site.tsilva.eu" : host
             return WebsiteProbe(status: 200, hasSitemapXML: true, sitemapURL: "https://\(canonical)/sitemap.xml")
-        }, inventory: { projects }, visibility: { _ in .public }, searchConsole: {
+        }, inventory: { projects }, visibility: { _ in .public }, searchConsole: { property in
+            XCTAssertEqual(property, "sc-domain:tsilva.eu")
             await calls.record()
             return ["https://site.tsilva.eu/sitemap.xml"]
         }).filter { $0.id == id }
@@ -168,11 +218,12 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
         XCTAssertEqual(subsequentReads, 2)
     }
 
-    func testSearchConsoleAccessFailureIsSharedAndDoesNotReportMissingSitemaps() async {
+    func testSearchConsoleAccessFailureIsSharedAndDoesNotReportMissingSitemaps() async throws {
+        try write(".repoman.json", #"{"websitePolicy":{"searchConsoleProperty":"sc-domain:tsilva.eu"}}"#)
         let calls = Calls(), id = "website.sitemapSubmission", projects = projects
         let checks = RepositoryWebsiteChecks.checks(load: { _, _, _ in
             WebsiteProbe(status: 200, hasSitemapXML: true, sitemapURL: "https://site.tsilva.eu/sitemap.xml")
-        }, inventory: { projects }, visibility: { _ in .public }, searchConsole: {
+        }, inventory: { projects }, visibility: { _ in .public }, searchConsole: { _ in
             await calls.record()
             throw InspectionError.blocked("private-provider-error")
         }).filter { $0.id == id }
@@ -188,6 +239,11 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
     }
 
     func testSearchConsoleReaderRejectsAccessErrorsAndIncompleteResponses() throws {
+        XCTAssertEqual(try SearchConsoleSitemapInventory.endpoint(property: "sc-domain:example.com"),
+                       "https://www.googleapis.com/webmasters/v3/sites/sc-domain%3Aexample.com/sitemaps")
+        for property in ["sc-domain:example.com/elsewhere", "sc-domain:127.0.0.1", "sc-domain:example.com?key=value", "https://example.com/"] {
+            XCTAssertThrowsError(try SearchConsoleSitemapInventory.endpoint(property: property))
+        }
         let success = #"{"status":200,"body":{"sitemap":[{"path":"https://site.tsilva.eu/sitemap.xml"}]}}"#
         XCTAssertEqual(try SearchConsoleSitemapInventory.decode(Data(success.utf8)), ["https://site.tsilva.eu/sitemap.xml"])
         XCTAssertEqual(try SearchConsoleSitemapInventory.decode(Data(#"{"status":200,"body":{}}"#.utf8)), [])
@@ -199,6 +255,23 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try SearchConsoleSitemapInventory.decode(Data(response.utf8)))
         }
+    }
+
+    func testConfiguredDomainPolicyLimitsVercelAndSearchConsoleCoverage() async throws {
+        try write(".repoman.json", #"{"websitePolicy":{"allowedDomains":["example.net","example.org"],"searchConsoleProperty":"sc-domain:example.net"}}"#)
+        let projects = [WebsiteProject(id: "prj_site", repository: "fixture/site",
+            domains: ["www.example.net", "example.org", "notexample.net"])]
+        let checks = RepositoryWebsiteChecks.checks(load: { host, _, allowed in
+            XCTAssertEqual(host, "www.example.net")
+            XCTAssertEqual(allowed, ["www.example.net"])
+            return WebsiteProbe(status: 200, hasSitemapXML: true, sitemapURL: "https://\(host)/sitemap.xml")
+        }, inventory: { projects }, visibility: { _ in .public }, searchConsole: { property in
+            XCTAssertEqual(property, "sc-domain:example.net")
+            return []
+        }).filter { $0.id == "website.sitemapSubmission" }
+        let report = await RepositoryIssueCatalog(checks: checks).inspect(snapshot())
+        XCTAssertEqual(report.findings().map(\.subject), ["www.example.net"])
+        XCTAssertTrue(report.unavailableChecks.isEmpty)
     }
 
     func testInventoryDiscoversMissingMetadataAndBothServicesShareOneProbe() async throws {
@@ -320,7 +393,9 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
         try write(".repo-metadata.toml", "short-name='site'\ndomains=[\n 'SITE.tsilva.eu', # production\n]\n[website]\ndomains=['ignored.tsilva.eu']")
         XCTAssertEqual(try WebsiteDomains.load(RepositoryInspectionContext(snapshot: snapshot())), ["site.tsilva.eu"])
         for raw in ["'site.tsilva.eu'", "['eviltsilva.eu']", "['tsilva.eu.evil.test']", "['https://site.tsilva.eu']", "['site.tsilva.eu:443']", "['*.tsilva.eu']", "['127.0.0.1']", "['a..tsilva.eu']", "['a.tsilva.eu','A.tsilva.eu']", "[true]", "['a.tsilva.eu',,]"] {
-            XCTAssertThrowsError(try WebsiteDomains.parse(raw), raw)
+            var policy = RepositoryCheckPolicy.WebsitePolicy()
+            policy.allowedDomains = ["tsilva.eu"]
+            XCTAssertThrowsError(try WebsiteDomains.parse(raw, policy: policy), raw)
         }
         try write(".repo-metadata.toml", "domains=['a.tsilva.eu']\ndomains=['b.tsilva.eu']")
         XCTAssertThrowsError(try WebsiteDomains.load(RepositoryInspectionContext(snapshot: snapshot())))
@@ -398,6 +473,30 @@ final class RepositoryWebsiteChecksTests: XCTestCase {
         }
         try write(".repoman.yaml", manifest.replacingOccurrences(of: "    sentry-exception-reason: Server telemetry reviewed separately.\n", with: ""))
         XCTAssertThrowsError(try WebsiteDomains.load(RepositoryInspectionContext(snapshot: snapshot())))
+    }
+
+    func testInheritedTelemetryAppliesToDiscoveredSitesAndSiteOverrides() async throws {
+        try write(".repoman.json", #"{"websites":{"site.tsilva.eu":{"url":"https://site.tsilva.eu/","ga4-expectation":"required","ga4-verification-path":"/chat","sentry-expectation":"disabled","sentry-exception-reason":"Server telemetry is reviewed separately."}}}"#)
+        let shared = #"{"websitePolicy":{"telemetryDefaults":{"ga4":"optional","sentry":"required"}}}"#
+        var context = RepositoryInspectionContext(snapshot: snapshot())
+        context.ownerPolicy = try OwnerCheckPolicy.validated(Data(shared.utf8), source: "fixture/.github")
+        let projects = [WebsiteProject(id: "prj_site", repository: "fixture/site", domains: ["site.tsilva.eu", "discovered.tsilva.eu"])]
+        let expectedPaths = ["site.tsilva.eu": "/chat", "discovered.tsilva.eu": "/"]
+        let calls = Calls(), healthy = healthy
+        let checks = RepositoryWebsiteChecks.checks(load: { domain, path, _ in
+            XCTAssertEqual(path, expectedPaths[domain])
+            await calls.record()
+            return healthy
+        }, inventory: { projects }).filter { ["website.analytics", "website.sentry"].contains($0.id) }
+        for check in checks {
+            let result = try await check.evaluate(context)
+            if case .findings(let findings) = result { XCTAssertTrue(findings.isEmpty) }
+            else { XCTFail("Expected complete coverage for \(check.id)") }
+        }
+        XCTAssertEqual(context.appliedExceptions["website.analytics"], ["discovered.tsilva.eu": "Optional: Inherited default in websitePolicy.telemetryDefaults."])
+        XCTAssertEqual(context.appliedExceptions["website.sentry"], ["site.tsilva.eu": "Disabled: Server telemetry is reviewed separately."])
+        let probeCount = await calls.value()
+        XCTAssertEqual(probeCount, 2)
     }
 
     func testStaleLocalVercelLinkCannotOverrideGitRepositoryBinding() async throws {

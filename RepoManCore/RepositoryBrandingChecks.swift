@@ -6,7 +6,7 @@ enum RepositoryBrandingChecks {
     static let assetsID = "branding.assets"
     static let provenanceID = "branding.provenance"
     private static let recordPath = "image-assets/provenance.json"
-    private static let currentModels: Set<String> = ["gpt-image-2.5-sunburst", "gpt-image-2.5-sunburst-2026-09-08"]
+    private static let baselineModel = "codex/gpt-image-2.6"
 
     private enum Profile: String, Decodable {
         case web, apple, android, desktop
@@ -430,9 +430,9 @@ enum RepositoryBrandingChecks {
                 unknown.append(source.path + ": Exact model, generation time or evidence is unavailable.")
                 continue
             }
-            if !currentModels.contains(model) {
+            if model != baselineModel {
                 findings.append(finding(context, provenanceID, source.path, "Recorded model outside branding baseline",
-                                        "Expected a recorded GPT Image 2.5 Sunburst generation."))
+                                        "Expected a recorded \(baselineModel) generation."))
             }
         }
         return unknown.isEmpty ? .findings(findings) : .partial(findings, unknown.joined(separator: "\n"))

@@ -76,11 +76,13 @@ enum RepositoryCIChecks {
             RepositoryCheck(id: "ci.coverage", title: "Routine validation coverage", category: .ci, symbol: "checkmark.shield", evaluate: { context in
                 let policy = try RepositoryCheckPolicy.load(context)
                 let files = try CheckSupport.rootFiles(context)
-                let components = try coverageComponents(context, policy: policy)
-                guard !components.isEmpty || hasCode(files) else { return .notApplicable("No recognized code components.") }
+                let commands = policy.ci.commands
+                let components = commands == nil ? try coverageComponents(context, policy: policy) : []
+                guard commands != nil || !components.isEmpty || hasCode(files) else { return .notApplicable("No recognized code components.") }
                 if try files.contains(where: { [".gitlab-ci.yml", "Jenkinsfile", "azure-pipelines.yml", ".travis.yml"].contains($0) }) || !(try context.filenames(in: ".circleci")).isEmpty || !(try context.filenames(in: ".buildkite")).isEmpty {
-                    throw InspectionError.blocked("External CI configuration is present; component coverage supports GitHub Actions.")
+                    throw InspectionError.blocked("External CI configuration is present. Routine validation coverage supports GitHub Actions.")
                 }
+                if let commands { return try declaredCoverage(context, policy: policy, commands: commands) }
                 let workflows = try CheckSupport.workflows(context)
                 var findings: [RepositoryFinding] = [], uncertain: [String] = []
                 var scriptSources: [String: WorkflowCoverage.Result] = [:]
@@ -126,6 +128,30 @@ enum RepositoryCIChecks {
         ]
     }
 
+    private static func declaredCoverage(_ context: RepositoryInspectionContext, policy: RepositoryCheckPolicy,
+                                         commands: [RepositoryCheckPolicy.CIPolicy.Command]) throws -> RepositoryCheckResult {
+        let workflows = try CheckSupport.workflowPaths(context).map { try? context.workflowLines($0) }
+        var findings: [RepositoryFinding] = [], uncertain: [String] = []
+        for command in commands {
+            let outcomes = workflows.map { lines in
+                lines.map {
+                    WorkflowCoverage.analyze($0, componentPath: command.workingDirectory, declaredCommand: command.arguments)
+                } ?? .unknown
+            }
+            if outcomes.contains(.covered) { continue }
+            if outcomes.contains(.unknown) {
+                uncertain.append("CI invocation of '\(command.id)' could not be established statically.")
+                continue
+            }
+            findings.append(CheckSupport.finding(context, "ci.coverage", "command#\(command.id)",
+                "Required local command is missing from CI",
+                "No routine GitHub Actions job runs the declared CI command '\(command.id)' from '\(command.workingDirectory)'.",
+                .ci, "checkmark.shield"))
+        }
+        findings = context.applyingExceptions(findings, policy: policy)
+        return uncertain.isEmpty ? .findings(findings) : .partial(findings, uncertain.prefix(10).joined(separator: " "))
+    }
+
     private struct CoverageComponent { let path: String; let ecosystem: String; let requires: [String] }
     private static func coverageComponents(_ context: RepositoryInspectionContext, policy: RepositoryCheckPolicy) throws -> [CoverageComponent] {
         if let explicit = policy.ci.components { return explicit.map { CoverageComponent(path: $0.path == "./" ? "." : $0.path, ecosystem: $0.ecosystem, requires: $0.requires) } }
@@ -163,11 +189,18 @@ enum WorkflowCoverage {
         let indent: Int
         let text: String
     }
+    // These executables run outside the step shell. Shell builtins and control
+    // words could change the directory, suppress failures, or skip later lines.
+    private static let multilineExecutables: Set<String> = [
+        "bun", "bunx", "cargo", "go", "make", "node", "npm", "npx", "pnpm",
+        "poetry", "pytest", "python", "python3", "swift", "uv", "xcodebuild", "yarn"
+    ]
     static func analyze(_ source: String) -> Result {
         guard let parsed = try? WorkflowInspection.lines(source) else { return .unknown }
         return analyze(parsed)
     }
     static func analyze(_ parsed: [WorkflowInspection.Line], componentPath: String? = nil, kind: String? = nil, ecosystem: String? = nil,
+                        declaredCommand: [String]? = nil,
                         scriptValidation: ((String, Int, String) -> Result)? = nil) -> Result {
         let lines = parsed.map { Line(indent: $0.indent, text: $0.text) }
         guard let onIndex = lines.firstIndex(where: { $0.indent == 0 && key($0.text) == "on" }),
@@ -219,6 +252,16 @@ enum WorkflowCoverage {
             if expression == "false" { return .missing }
             return expression == "true" ? .covered : .unknown
         }
+        func failureHandling(_ scope: [Line], indent: Int) -> Result {
+            let values = scope.filter { $0.indent == indent && key($0.text) == "continue-on-error" }
+            guard values.count <= 1 else { return .unknown }
+            guard let line = values.first else { return .covered }
+            switch InspectionConfig.scalar(value(line.text)) {
+            case "false": return .covered
+            case "true": return .missing
+            default: return .unknown
+            }
+        }
         func jobState(_ index: Int, visited: Set<Int> = []) -> Result {
             guard !visited.contains(index), visited.count < 100 else { return .unknown }
             let body = block(jobs, at: index)
@@ -262,30 +305,56 @@ enum WorkflowCoverage {
                     fields[0] = Line(indent: stepIndent + 2, text: String(fields[0].text.dropFirst(2)))
                     let stepState = condition(fields, indent: stepIndent + 2)
                     if stepState == .missing { continue }
+                    func runField(_ name: String) -> String? {
+                        let stepFields = fields.filter { $0.indent == stepIndent + 2 && key($0.text) == name }
+                        if stepFields.count > 1 { return "${{ unsupported }}" }
+                        return stepFields.first.map { value($0.text) }
+                            ?? defaultRunField(name, in: body, indent: fieldIndent)
+                            ?? defaultRunField(name, in: lines, indent: 0)
+                    }
                     for index in fields.indices where fields[index].indent == stepIndent + 2 {
                         let field = key(fields[index].text), text = value(fields[index].text)
                         if field == "uses" {
                             if !matches(text, #"^(actions/(?:checkout|setup-[a-z0-9-]+|cache|upload-artifact|download-artifact|dependency-review-action)@|github/codeql-action/|astral-sh/setup-uv@|docker/setup-|pnpm/action-setup@|ruby/setup-ruby@|dtolnay/rust-toolchain@)"#) { uncertain = true }
                         }
                         if field == "run" {
-                            let command = text.hasPrefix("|") || text.hasPrefix(">") ? block(fields, at: index).map(\.text).joined(separator: "\n") : text
+                            let isBlock = text.hasPrefix("|") || text.hasPrefix(">")
+                            let runLines = block(fields, at: index).map(\.text)
+                            if let declaredCommand {
+                                let runFields = fields.filter { $0.indent == stepIndent + 2 && key($0.text) == "run" }
+                                guard runFields.count == 1,
+                                      isBlock ? matches(text, #"^[|>][+-]?$"#) : runLines.isEmpty else {
+                                    uncertain = true
+                                    continue
+                                }
+                                let commands = isBlock ? runLines : [InspectionConfig.scalar(text) ?? ""]
+                                let arguments = commands.compactMap(literalCommand)
+                                guard !arguments.isEmpty, arguments.count == commands.count else { uncertain = true; continue }
+                                if arguments.count > 1 {
+                                    guard text.hasPrefix("|"), arguments.allSatisfy({ multilineExecutables.contains($0[0]) }) else {
+                                        uncertain = true
+                                        continue
+                                    }
+                                }
+                                guard arguments.contains(declaredCommand) else { continue }
+                                guard let directory = normalizedDirectory(runField("working-directory") ?? ".") else { uncertain = true; continue }
+                                guard directory == componentPath else { continue }
+                                let jobFailure = failureHandling(body, indent: fieldIndent)
+                                let stepFailure = failureHandling(fields, indent: stepIndent + 2)
+                                if jobFailure == .missing || stepFailure == .missing { continue }
+                                let shell = InspectionConfig.scalar(runField("shell")) ?? "bash"
+                                if state == .covered && stepState == .covered && jobFailure == .covered &&
+                                    stepFailure == .covered && ["bash", "sh"].contains(shell) { return .covered }
+                                uncertain = true
+                                continue
+                            }
+                            let command = isBlock ? runLines.joined(separator: "\n") : text
                             let script = scriptValidation?(key(jobs[job].text), offset, command) ?? .missing
                             if validationCommand(command) || script == .covered {
                                 if let componentPath {
                                     guard script == .covered || languageMatches(command, ecosystem ?? "generic") else { continue }
                                     if matches(command, #"(?:^|[;&\n])\s*cd\s"#) { uncertain = true; continue }
-                                    func defaultsDirectory(_ scope: [Line], indent: Int) -> String? {
-                                        guard let defaults = scope.indices.first(where: { scope[$0].indent == indent && key(scope[$0].text) == "defaults" }) else { return nil }
-                                        let declaration = value(scope[defaults].text)
-                                        if !declaration.isEmpty && declaration != "{}" { return "${{ unsupported }}" }
-                                        let defaultsBlock = block(scope, at: defaults)
-                                        guard let run = defaultsBlock.indices.first(where: { key(defaultsBlock[$0].text) == "run" }) else { return nil }
-                                        if !value(defaultsBlock[run].text).isEmpty && value(defaultsBlock[run].text) != "{}" { return "${{ unsupported }}" }
-                                        return block(defaultsBlock, at: run).first(where: { key($0.text) == "working-directory" }).map { value($0.text) }
-                                    }
-                                    let declared = fields.first(where: { $0.indent == stepIndent + 2 && key($0.text) == "working-directory" }).map { value($0.text) }
-                                        ?? defaultsDirectory(Array(body.prefix(steps)), indent: fieldIndent)
-                                        ?? defaultsDirectory(Array(lines.prefix(jobsIndex)), indent: 0) ?? "."
+                                    let declared = runField("working-directory") ?? "."
                                     guard let directory = normalizedDirectory(declared), let expected = normalizedDirectory(componentPath) else { uncertain = true; continue }
                                     guard directory == expected else { continue }
                                     let kinds: Set<String> = script == .covered ? ["test"] : validationKinds(command)
@@ -304,6 +373,35 @@ enum WorkflowCoverage {
         }
         return uncertain ? .unknown : .missing
     }
+    private static func defaultRunField(_ name: String, in scope: [Line], indent: Int) -> String? {
+        let declarations = scope.indices.filter { scope[$0].indent == indent && key(scope[$0].text) == "defaults" }
+        if declarations.count > 1 { return "${{ unsupported }}" }
+        guard let defaults = declarations.first else { return nil }
+        let declaration = value(scope[defaults].text)
+        if !declaration.isEmpty && declaration != "{}" { return "${{ unsupported }}" }
+        let defaultsBlock = block(scope, at: defaults)
+        let runs = defaultsBlock.indices.filter { defaultsBlock[$0].indent == defaultsBlock.first?.indent && key(defaultsBlock[$0].text) == "run" }
+        if runs.count > 1 { return "${{ unsupported }}" }
+        guard let run = runs.first else { return nil }
+        let runDeclaration = value(defaultsBlock[run].text)
+        if !runDeclaration.isEmpty && runDeclaration != "{}" { return "${{ unsupported }}" }
+        let runBlock = block(defaultsBlock, at: run)
+        let fields = runBlock.filter { $0.indent == runBlock.first?.indent && key($0.text) == name }
+        if fields.count > 1 { return "${{ unsupported }}" }
+        return fields.first.map { value($0.text) }
+    }
+
+    static func literalCommand(_ source: String) -> [String]? {
+        let text = source.trimmingCharacters(in: .whitespaces)
+        let argument = #"[A-Za-z0-9_./:@%+,=-]+|'[^'$\r\n]*'|"[^"\\$\x60\r\n]*""#
+        guard CheckSupport.matches(text, #"\A[A-Za-z0-9_./-]+(?:[ \t]+(?:"# + argument + #"))*\z"#) else { return nil }
+        return CheckSupport.captures(text, argument).map { match in
+            let token = match[0]
+            if token.hasPrefix("'") || token.hasPrefix("\"") { return String(token.dropFirst().dropLast()) }
+            return token
+        }
+    }
+
     private static func block(_ lines: [Line], at index: Int) -> [Line] {
         Array(lines.dropFirst(index + 1).prefix { $0.indent > lines[index].indent })
     }

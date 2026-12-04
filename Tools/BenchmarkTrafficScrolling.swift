@@ -5,16 +5,17 @@ import SwiftUI
 // private setters without exposing a production mutation API.
 extension WebsiteTrafficStore {
     func loadScrollingFixture(count: Int) {
+        guard let repository else { return }
         loadDemo()
-        let templates = sites
-        sites = (0..<count).map { index in
+        let templates = visibleSites
+        sitesByRepository[repository] = (0..<count).map { index in
             let template = templates[index % templates.count]
             let hostname = String(format: "site-%04d.example", index)
             let query = WebsiteTrafficQuery(reader: "/demo", propertyId: "1", hostname: hostname)
             if let source = template.query, let entry = cache[CacheKey(query: source, period: period)] {
                 cache[CacheKey(query: query, period: period)] = entry
             }
-            return WebsiteTrafficSite(repository: "example/site-\(index)", hostname: hostname, query: query)
+            return WebsiteTrafficSite(repository: repository, hostname: hostname, query: query)
         }
     }
 }
@@ -26,9 +27,9 @@ struct BenchmarkTrafficScrolling {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         app.finishLaunching()
-        let traffic = WebsiteTrafficStore()
+        let traffic = WebsiteTrafficStore(repository: "tsilva/scummweb")
         traffic.period = .quarter
-        let hosting = NSHostingView(rootView: WebsiteTrafficView(traffic: traffic, isDemo: true)
+        let hosting = NSHostingView(rootView: WebsiteTrafficView(traffic: traffic, hasSelection: true, isDemo: true)
             .preferredColorScheme(.dark))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1200, height: 720),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
@@ -118,7 +119,7 @@ struct BenchmarkTrafficScrolling {
             guard document.frame.width <= clip.bounds.width + 1 else { fail("Resized traffic content exceeds viewport width") }
             traffic.period = .week
             settle(for: 0.1)
-            guard traffic.sites.count == 8, traffic.reportingSites.first.flatMap({ traffic.report(for: $0) })?.days.count == 7
+            guard traffic.visibleSites.count == 1, traffic.reportingSites.first.flatMap({ traffic.report(for: $0) })?.days.count == 7
                 else { fail("Period switching did not refresh the hosted traffic view") }
             print("PASS: native scrollbar tracking, row expansion/collapse, resizing, and period switching")
         }

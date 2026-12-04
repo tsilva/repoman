@@ -36,9 +36,30 @@ final class RepositoryMaintenanceGapsTests: XCTestCase {
         try git(["add", "--force", "."])
         var report = try await inspect("files.generatedTracked")
         XCTAssertEqual(Set(report.findings().map(\.subject)), Set(paths.prefix(4)))
+        XCTAssertEqual(Set(report.findings().map(\.severity)), [.blocked])
         try write(".repoman.json", #"{"version":1,"exceptions":{"files.generatedTracked":{".build/debug/cache":"Intentional fixture"}}}"#)
         report = try await inspect("files.generatedTracked")
         XCTAssertFalse(report.findings().contains { $0.subject == ".build/debug/cache" })
+        XCTAssertTrue(report.unavailableChecks.isEmpty)
+    }
+
+    func testTrackedIgnoredFilesAndExposedGeneratedFilesAreBlockers() async throws {
+        try write(".gitignore", "*.tmp\n!.kept.tmp\n.next/\n")
+        try write("nested/.gitignore", "*.log\n")
+        for path in ["ordinary.tmp", "nested/service.log", ".kept.tmp", "main.swift"] { try write(path, "fixture") }
+        try git(["add", "--force", "."])
+        try write(".next/ignored", "fixture")
+        try write(".venv/unignored", "fixture")
+        try write(".internal/notes", "fixture")
+        try write("other-untracked.swift", "fixture")
+        try write(".git/info/exclude", ".internal/\nmain.swift\n")
+        try write(".repoman.json", #"{"generatedFilePaths":[".internal"]}"#)
+
+        let report = try await inspect("files.generatedTracked")
+        let findings = report.findings()
+        XCTAssertEqual(Set(findings.map(\.subject)), ["ordinary.tmp", "nested/service.log", ".venv/unignored", ".internal/notes"])
+        XCTAssertEqual(Set(findings.map(\.severity)), [.blocked])
+        XCTAssertTrue(findings.first { $0.subject == ".internal/notes" }?.evidence.contains("missing an effective .gitignore rule") == true)
         XCTAssertTrue(report.unavailableChecks.isEmpty)
     }
     func testDependabotPaginationSeveritiesAndReadOnlyRequest() async throws {

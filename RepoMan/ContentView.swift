@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 private enum RepositoryOverview: String, CaseIterable {
@@ -34,7 +35,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var search = ""
     @State private var showsRepositoryChanges = false
-    @StateObject private var websiteTraffic = WebsiteTrafficStore(scope: .repository(nil))
+    @StateObject private var websiteTraffic = WebsiteTrafficStore()
     @StateObject private var inboxes = RepositoryInboxStore()
     @State private var overview: RepositoryOverview = ProcessInfo.processInfo.arguments.contains("--inboxes") ? .inboxes
         : (ProcessInfo.processInfo.arguments.contains("--traffic") ? .traffic : .repositories)
@@ -42,7 +43,8 @@ struct ContentView: View {
     @AppStorage("repositoryFilter") private var repositoryFilter: RepositoryFilter = .all
     @AppStorage("repositorySort") private var repositorySort: RepositorySort = .name
     @AppStorage("repositorySortAscending") private var sortAscending = true
-    @AppStorage("inboxSidebarOnlyOpen") private var inboxSidebarOnlyOpen = true
+    @AppStorage("sortStarredRepositoriesFirst") private var sortStarredFirst = true
+    @AppStorage("inboxSidebarOnlyOpen") private var inboxSidebarOnlyOpen = false
     @AppStorage("inboxSidebarSort") private var inboxSidebarSort: RepositoryInboxStore.SidebarSort = .openTasks
     @AppStorage("inboxSidebarSortAscending") private var inboxSidebarSortAscending = false
     @AppStorage("sidebarWidth") private var sidebarWidth = 340.0
@@ -115,15 +117,12 @@ struct ContentView: View {
         .containerBackground(.clear, for: .window)
         .toolbarBackground(Theme.topBar.opacity(reduceTransparency ? 1 : 0.98), for: .windowToolbar)
         .toolbarBackgroundVisibility(.visible, for: .windowToolbar)
-        .focusedSceneValue(\.websiteTrafficRefresh, showsTraffic ? {
+        .focusedSceneValue(\.websiteTrafficRefresh, showsTraffic && websiteTraffic.repository != nil ? {
             Task { await websiteTraffic.refresh(demo: store.isDemo, force: true) }
         } : nil)
-        .onAppear { store.start(); selectRepositoryTraffic() }
-        .onChange(of: overview) { _, mode in
-            if mode == .traffic { selectRepositoryTraffic() }
-        }
-        .onChange(of: store.selectedRepository) { _, _ in
-            if websiteTraffic.scope != .all { selectRepositoryTraffic() }
+        .onAppear { store.start() }
+        .onChange(of: GA4TrafficConfiguration.repositoryKey(for: store.selectedRepository?.remoteURL), initial: true) { _, key in
+            websiteTraffic.repository = key
         }
         .onChange(of: store.repositories.map(\.id)) { _, ids in
             if let selected = inboxes.repositoryID, !ids.contains(selected) { inboxes.repositoryID = nil }
@@ -132,10 +131,6 @@ struct ContentView: View {
                                                      set: { if !$0 { updater.errorMessage = nil } })) {
             Button("OK", role: .cancel) { updater.errorMessage = nil }
         } message: { Text(updater.errorMessage ?? "") }
-    }
-
-    private func selectRepositoryTraffic() {
-        websiteTraffic.scope = .repository(GA4TrafficConfiguration.repositoryKey(for: store.selectedRepository?.remoteURL))
     }
 
     private func trafficNavigationBar(sidebarWidth: CGFloat) -> some View {
@@ -236,7 +231,7 @@ struct ContentView: View {
                     ToolbarActionButton(symbol: "arrow.clockwise", title: "Refresh website traffic", isRotating: websiteTraffic.isRefreshing) {
                         Task { await websiteTraffic.refresh(demo: store.isDemo, force: true) }
                     }
-                    .disabled(websiteTraffic.isRefreshing)
+                    .disabled(websiteTraffic.repository == nil || websiteTraffic.isRefreshing)
                     .accessibilityIdentifier("refresh-website-traffic-button")
                 } else if overview == .inboxes {
                     ToolbarActionButton(symbol: "arrow.clockwise", title: "Refresh inboxes", isRotating: inboxes.isRefreshing) {
@@ -305,6 +300,7 @@ struct ContentView: View {
                 .accessibilityIdentifier("inbox-sidebar-filter")
                 ToolbarIconMenu(symbol: "arrow.up.arrow.down", title: "Sort inbox repositories",
                                 value: "\(inboxSidebarSort.rawValue), \(inboxSidebarSortAscending ? "ascending" : "descending")") {
+                    starredRepositoriesSortOption
                     ForEach(RepositoryInboxStore.SidebarSort.allCases, id: \.self) { sort in
                         Button {
                             if inboxSidebarSort != sort {
@@ -349,6 +345,7 @@ struct ContentView: View {
                 title: "Sort repositories",
                 value: "\(repositorySort.rawValue), \(sortAscending ? "ascending" : "descending")"
             ) {
+                starredRepositoriesSortOption
                 ForEach(RepositorySort.allCases, id: \.self) { sort in
                     Button {
                         if repositorySort != sort {
@@ -419,27 +416,27 @@ struct ContentView: View {
         }
     }
 
+    @ViewBuilder
+    private var starredRepositoriesSortOption: some View {
+        Toggle("Starred first", isOn: $sortStarredFirst)
+        Divider()
+    }
+
     private var filteredRepositories: [RepositorySnapshot] {
         if overview == .inboxes {
             return inboxes.sidebarRepositories(store.repositories, search: search, onlyOpen: inboxSidebarOnlyOpen,
                                                sort: inboxSidebarSort, ascending: inboxSidebarSortAscending)
         }
-        return repositorySort.repositories(
-            store.repositories,
-            filter: .all,
-            search: search,
-            ascending: sortAscending,
-            githubCounts: { repository in
-                store.counts(for: repository).map { ($0.stars, $0.forks) }
-            },
-            activeUsers: { repository in
-                guard let window = repositorySort.trafficWindow,
-                      let reading = store.traffic(for: repository)?[window], !reading.isStale else { return nil }
-                return reading.count
-            }
-        ).filter {
-            repositoryFilter != .needsAttention || store.loadingRepositoryIDs.contains($0.id)
-                || store.issues(in: $0).contains { $0.status != .information }
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let candidates = store.repositories.filter { repository in
+            guard query.isEmpty || repository.name.localizedCaseInsensitiveContains(query) else { return false }
+            if repositoryFilter != .needsAttention || store.loadingRepositoryIDs.contains(repository.id) { return true }
+            let counts = store.issueStatusCounts(in: repository)
+            return counts[.finding, default: 0] > 0 || counts[.incomplete, default: 0] > 0
+        }
+        if repositorySort == .name, sortAscending, !store.isDemo { return candidates }
+        return repositorySort.repositories(candidates, ascending: sortAscending) { repository in
+            store.counts(for: repository).map { ($0.stars, $0.forks) }
         }
     }
 
@@ -477,10 +474,9 @@ struct ContentView: View {
                     .padding(.bottom, 8)
             }
 
-            if overview == .inboxes || showsTraffic {
+            if overview == .inboxes {
                 Button {
-                    if showsTraffic { websiteTraffic.scope = .all }
-                    else { inboxes.repositoryID = nil }
+                    inboxes.repositoryID = nil
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "tray.full")
@@ -488,12 +484,12 @@ struct ContentView: View {
                         Spacer()
                     }
                     .padding(.horizontal, 14).frame(height: 36)
-                    .background((showsTraffic ? websiteTraffic.scope == .all : inboxes.repositoryID == nil) ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
+                    .background((inboxes.repositoryID == nil) ? Theme.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).foregroundStyle(Theme.primary)
                 .padding(.horizontal, 14).padding(.bottom, 6)
-                .accessibilityIdentifier(showsTraffic ? "traffic-all-repositories" : "inbox-all-repositories")
+                .accessibilityIdentifier("inbox-all-repositories")
             }
 
             repositoryList
@@ -551,21 +547,28 @@ struct ContentView: View {
 
     @ViewBuilder
     private var repositoryList: some View {
-        let repositories = filteredRepositories
+        let filtered = filteredRepositories
+        let repositories = sortStarredFirst
+            ? RepositorySort.starredFirst(filtered, starredIDs: store.starredRepositoryIDs) : filtered
         let inboxStatuses = overview == .inboxes ? inboxes.sidebarStatuses : nil
         if !repositories.isEmpty {
             NativeRepositoryList(
                 rows: repositories.map {
                     RepositoryListRow(repository: $0, isLoading: store.loadingRepositoryIDs.contains($0.id),
                                       checkProgress: store.repositoryCheckProgress[$0.id], githubCounts: store.counts(for: $0),
-                                      inboxStatus: inboxStatuses == nil ? nil : (inboxStatuses?[$0.id] ?? .loading))
+                                      inboxStatus: inboxStatuses == nil ? nil : (inboxStatuses?[$0.id] ?? .loading),
+                                      isStarred: store.starredRepositoryIDs.contains($0.id))
                 },
-                selectedPath: overview == .inboxes ? inboxes.repositoryID : (showsTraffic && websiteTraffic.scope == .all ? nil : store.selectedPath),
+                selectedPath: overview == .inboxes ? inboxes.repositoryID : store.selectedPath,
                 statusCounts: { store.issueStatusCounts(in: $0) },
-                onSelect: {
-                    if overview == .inboxes { inboxes.repositoryID = $0.id }
-                    else if showsTraffic { store.select($0); selectRepositoryTraffic() }
-                    else { store.select($0); overview = .repositories }
+                onToggleStar: { store.toggleStar(for: $0) },
+                onSelect: { repository in
+                    switch overview {
+                    case .repositories, .traffic:
+                        store.select(repository)
+                    case .inboxes:
+                        inboxes.repositoryID = repository.id
+                    }
                 }
             )
         } else {
@@ -639,7 +642,7 @@ struct ContentView: View {
             RepositoryInboxesView(inboxes: inboxes, repositories: store.repositories,
                                   repositoryID: inboxes.repositoryID, isDemo: store.isDemo)
         } else if showsTraffic {
-            WebsiteTrafficView(traffic: websiteTraffic, isDemo: store.isDemo)
+            WebsiteTrafficView(traffic: websiteTraffic, hasSelection: store.selectedRepository != nil, isDemo: store.isDemo)
         } else if let repository = store.selectedRepository {
             if repository.branch.isEmpty {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -970,14 +973,39 @@ private struct RepositoryListRow: Equatable {
     let checkProgress: RepositoryCheckProgress?
     let githubCounts: GitHubRepositoryCounts?
     let inboxStatus: RepositoryInboxStore.SidebarStatus?
+    let isStarred: Bool
+
+    static func == (left: Self, right: Self) -> Bool {
+        let a = left.repository
+        let b = right.repository
+        return a.id == b.id && a.name == b.name && a.branch == b.branch
+            && a.ahead == b.ahead && a.behind == b.behind && a.changedFileCount == b.changedFileCount
+            && a.staleBranches.count == b.staleBranches.count && a.worktrees.count == b.worktrees.count
+            && left.hasFreshRemoteComparison == right.hasFreshRemoteComparison
+            && left.isLoading == right.isLoading && left.checkProgress == right.checkProgress
+            && left.githubCounts == right.githubCounts && left.inboxStatus == right.inboxStatus && left.isStarred == right.isStarred
+    }
+
+    let hasFreshRemoteComparison: Bool
+
+    init(repository: RepositorySnapshot, isLoading: Bool, checkProgress: RepositoryCheckProgress?,
+         githubCounts: GitHubRepositoryCounts?, inboxStatus: RepositoryInboxStore.SidebarStatus?, isStarred: Bool) {
+        self.repository = repository
+        self.isLoading = isLoading
+        self.checkProgress = checkProgress
+        self.githubCounts = githubCounts
+        self.inboxStatus = inboxStatus
+        self.isStarred = isStarred
+        hasFreshRemoteComparison = repository.hasFreshRemoteComparison
+    }
 }
 
-/// NSTableView recycles a small set of independently hosted rows. Scrolling no
-/// longer changes the SwiftUI layout graph for the entire repository sidebar.
+/// AppKit reuses the visible cells without hosting a SwiftUI layout tree per row.
 private struct NativeRepositoryList: NSViewRepresentable {
     let rows: [RepositoryListRow]
     let selectedPath: String?
     let statusCounts: (RepositorySnapshot) -> [RepositoryIssueStatus: Int]
+    let onToggleStar: (RepositorySnapshot) -> Void
     let onSelect: (RepositorySnapshot) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -1024,7 +1052,7 @@ private struct NativeRepositoryList: NSViewRepresentable {
         coordinator.parent = self
         coordinator.synchronizingSelection = true
         defer { coordinator.synchronizingSelection = false }
-        if previous.rows.map({ $0.repository.id }) != rows.map({ $0.repository.id }) || table.numberOfRows != rows.count {
+        if table.numberOfRows != rows.count || !previous.rows.elementsEqual(rows, by: { $0.repository.id == $1.repository.id }) {
             table.reloadData()
         } else {
             let visible = table.rows(in: table.visibleRect)
@@ -1040,25 +1068,59 @@ private struct NativeRepositoryList: NSViewRepresentable {
     }
 
     final class RepositoryCell: NSTableCellView {
-        let hosting = NSHostingView(rootView: AnyView(EmptyView()))
-        var data: RepositoryListRow?
-        var statusCounts: [RepositoryIssueStatus: Int] = [:]
-        var isSelected = false
+        private let rowView = RepositoryRowView()
+        private let starButton = NSButton()
+        private static let emptyStar = starSymbol("star")
+        private static let filledStar = starSymbol("star.fill")
+        var select: (() -> Void)? {
+            get { rowView.select }
+            set { rowView.select = newValue }
+        }
+        var toggleStar: (() -> Void)?
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
-            hosting.sizingOptions = []
-            hosting.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(hosting)
-            NSLayoutConstraint.activate([
-                hosting.leadingAnchor.constraint(equalTo: leadingAnchor),
-                hosting.trailingAnchor.constraint(equalTo: trailingAnchor),
-                hosting.topAnchor.constraint(equalTo: topAnchor),
-                hosting.bottomAnchor.constraint(equalTo: bottomAnchor)
-            ])
+            rowView.wantsLayer = true
+            rowView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+            rowView.autoresizingMask = [.width, .height]
+            rowView.frame = bounds
+            starButton.isBordered = false
+            starButton.imagePosition = .imageOnly
+            starButton.target = self
+            starButton.action = #selector(pressStar)
+            addSubview(rowView)
+            addSubview(starButton)
         }
 
         required init?(coder: NSCoder) { fatalError("init(coder:) is unsupported") }
+
+        override func layout() {
+            super.layout()
+            let frame = NSRect(x: bounds.maxX - 60, y: bounds.midY - 14, width: 24, height: 28)
+            if starButton.frame != frame { starButton.frame = frame }
+        }
+
+        fileprivate func update(_ data: RepositoryListRow, counts: [RepositoryIssueStatus: Int], isSelected: Bool) {
+            let previous = rowView.presentation?.row
+            let starChanged = previous?.isStarred != data.isStarred
+            if starChanged {
+                starButton.image = data.isStarred ? Self.filledStar : Self.emptyStar
+                starButton.contentTintColor = NSColor(data.isStarred ? Theme.amber : Theme.secondary)
+                starButton.toolTip = data.isStarred ? "Unstar repository" : "Star repository"
+                starButton.setAccessibilityValue(data.isStarred ? "Starred" : nil)
+            }
+            if starChanged || previous?.repository.name != data.repository.name {
+                starButton.setAccessibilityLabel(data.isStarred ? "Unstar \(data.repository.name)" : "Star \(data.repository.name)")
+            }
+            rowView.update(RepositoryRowView.Presentation(row: data, counts: counts, isSelected: isSelected))
+        }
+
+        @objc private func pressStar() { toggleStar?() }
+
+        private static func starSymbol(_ name: String) -> NSImage? {
+            NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        }
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -1080,24 +1142,10 @@ private struct NativeRepositoryList: NSViewRepresentable {
 
         func configure(_ cell: RepositoryCell, row: Int) {
             let data = parent.rows[row]
-            let counts = parent.statusCounts(data.repository)
-            let isSelected = data.repository.id == parent.selectedPath
-            guard cell.data != data || cell.statusCounts != counts || cell.isSelected != isSelected else { return }
-            cell.data = data
-            cell.statusCounts = counts
-            cell.isSelected = isSelected
-            cell.hosting.rootView = AnyView(
-                RepositoryRow(repository: data.repository, statusCounts: counts,
-                              isLoading: data.isLoading, checkProgress: data.checkProgress, githubCounts: data.githubCounts,
-                              inboxStatus: data.inboxStatus,
-                              isSelected: isSelected) { [weak self] in
-                    self?.parent.onSelect(data.repository)
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .font(.system(size: 12))
-                .preferredColorScheme(.dark)
-            )
+            cell.select = { [weak self] in self?.parent.onSelect(data.repository) }
+            cell.toggleStar = { [weak self] in self?.parent.onToggleStar(data.repository) }
+            cell.update(data, counts: data.inboxStatus == nil ? parent.statusCounts(data.repository) : [:],
+                        isSelected: data.repository.id == parent.selectedPath)
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
@@ -1141,204 +1189,314 @@ final class DashboardNativeScroller: NSScroller {
     override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
 }
 
-private struct RepositoryRow: View {
-    @State private var isHovered = false
-    private let decorationInset: CGFloat = 12
-    let repository: RepositorySnapshot
-    let statusCounts: [RepositoryIssueStatus: Int]
-    let isLoading: Bool
-    let checkProgress: RepositoryCheckProgress?
-    let githubCounts: GitHubRepositoryCounts?
-    let inboxStatus: RepositoryInboxStore.SidebarStatus?
-    let isSelected: Bool
-    let action: () -> Void
+private final class RepositoryRowView: NSView {
+    struct Presentation: Equatable {
+        let row: RepositoryListRow
+        let counts: [RepositoryIssueStatus: Int]
+        let isSelected: Bool
+    }
 
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(repository.name)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.primary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .help(repository.name)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let inboxStatus {
-                            inboxBadge(inboxStatus)
-                        } else {
-                            RepositoryIssueStatusBadges(counts: statusCounts)
-                        }
-                    }
-                    if inboxStatus == nil, !repository.branch.isEmpty {
-                        branchLine()
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .layoutPriority(-1)
+    private(set) var presentation: Presentation?
+    var select: (() -> Void)?
+    private var hoverTracking: NSTrackingArea?
+    private var isHovered = false
+    override var isFlipped: Bool { true }
 
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Theme.secondary)
-                    .frame(width: 8, alignment: .trailing)
+    private static let nameFont = NSFont.systemFont(ofSize: 13, weight: .semibold)
+    private static let detailFont = NSFont.systemFont(ofSize: 11.5)
+    private static let badgeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    private static let countFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    private static let branch = symbol("arrow.triangle.branch", size: 10, color: Theme.secondary)
+    private static let star = symbol("star", size: 10, color: Theme.secondary)
+    private static let chevron = symbol("chevron.right", size: 10, color: Theme.secondary)
+    private static let badges = RepositoryIssueStatus.allCases.reduce(into: [RepositoryIssueStatus: RowSymbol]()) {
+        $0[$1] = symbol($1.symbol, size: 9, color: $1.color)
+    }
+    private static let textColors = [Theme.primary, Theme.secondary, Theme.blue, Theme.amber].reduce(into: [Color: CGColor]()) {
+        $0[$1] = NSColor($1).cgColor
+    }
+    private static var labelLines: [LabelKey: RowText] = [:]
+
+    func update(_ presentation: Presentation) {
+        guard self.presentation != presentation else { return }
+        self.presentation = presentation
+        let row = presentation.row
+        let repository = row.repository
+        var details = [repository.name]
+        if let status = row.inboxStatus {
+            details.append(status.description)
+        } else {
+            details.append(contentsOf: [repository.branch, "\(repository.ahead ?? 0) to push", "\(repository.behind ?? 0) to pull",
+                "\(repository.changedFileCount) changed files", "\(repository.staleBranches.count) stale branches",
+                "\(repository.worktrees.count) worktrees"])
+            if !row.hasFreshRemoteComparison && ((repository.ahead ?? 0) > 0 || (repository.behind ?? 0) > 0) {
+                details.append("Remote freshness unknown")
             }
-            .padding(.horizontal, 14)
-            .frame(height: 52)
-            .background {
-                ZStack {
-                    Rectangle()
-                        .fill(isSelected ? Theme.selection : (isHovered ? Theme.control : .clear))
-                    if inboxStatus == nil {
-                        RepositoryScanProgressBackground(isLoading: isLoading, progress: checkProgress)
-                            .id(repository.id)
-                    }
-                }
-                .padding(.trailing, decorationInset)
+            if let counts = row.githubCounts {
+                details.append("GitHub stars: \(counts.stars.formatted()), forks: \(counts.forks.formatted())")
             }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .overlay {
-            if inboxStatus == nil, isLoading { NativeTooltip(text: scanningHelp) }
-        }
-        .accessibilityValue(activityDescription)
-        .accessibilityLabel(inboxStatus != nil ? repository.name : "\(repository.name), \(repository.branch), \(repository.ahead ?? 0) to push, \(repository.behind ?? 0) to pull, \(repository.changedFileCount) changed files, \(repository.staleBranches.count) stale branches, \(repository.worktrees.count) worktrees")
-        .overlay(alignment: .bottom) {
-            if !isSelected {
-                Rectangle()
-                    .fill(Theme.border.opacity(0.55))
-                    .frame(height: 1)
-                    .padding(.horizontal, decorationInset)
+            for status in RepositoryIssueStatus.allCases where presentation.counts[status, default: 0] > 0 {
+                details.append("\(status.title): \(presentation.counts[status, default: 0])")
+            }
+            if row.isLoading {
+                details.append(row.checkProgress.map {
+                    "Scanning for issues: \($0.percentage)%, \($0.completed) of \($0.total) checks completed, \($0.remaining) remaining"
+                } ?? "Scanning for issues")
             }
         }
+        toolTip = details.joined(separator: " · ")
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(repository.name)
+        setAccessibilityValue(details.dropFirst().joined(separator: ", "))
+        setAccessibilitySelected(presentation.isSelected)
+        needsDisplay = true
     }
 
-    private func inboxBadge(_ status: RepositoryInboxStore.SidebarStatus) -> some View {
-        Group {
-            if let count = status.count {
-                Text("\(count.formatted()) open")
-                    .foregroundStyle(count > 0 ? Theme.blue : Theme.secondary)
-            } else {
-                Text("—").foregroundStyle(Theme.secondary)
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(enclosingScrollView?.documentView)
+        select?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let select else { return false }
+        select()
+        return true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTracking { removeTrackingArea(hoverTracking) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        hoverTracking = tracking
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed { needsDisplay = true }
+    }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+
+    override func updateLayer() {
+        guard let presentation, let layer, bounds.width > 0, bounds.height > 0 else { return }
+        let scale = window?.backingScaleFactor ?? 1
+        let width = Int(ceil(bounds.width * scale))
+        let height = Int(ceil(bounds.height * scale))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: Self.colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+        context.scaleBy(x: CGFloat(width) / bounds.width, y: CGFloat(height) / bounds.height)
+        context.translateBy(x: -bounds.minX, y: bounds.maxY)
+        context.scaleBy(x: 1, y: -1)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        drawContents(presentation)
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contents = context.makeImage()
+    }
+
+    private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private func drawContents(_ presentation: Presentation) {
+        let row = presentation.row
+        let background = bounds.insetBy(dx: 14, dy: 0)
+        if presentation.isSelected || isHovered {
+            NSColor(presentation.isSelected ? Theme.selection : Theme.control).setFill()
+            background.fill()
+        }
+        if row.isLoading && row.inboxStatus == nil {
+            let progress = min(1, max(0, row.checkProgress?.fraction ?? 0))
+            NSColor(Theme.primary).withAlphaComponent(0.08).setFill()
+            NSRect(x: background.minX, y: 0, width: max(4, background.width * progress), height: bounds.height).fill()
+        }
+        if !presentation.isSelected {
+            NSColor(Theme.border).withAlphaComponent(0.55).setFill()
+            NSRect(x: 26, y: bounds.maxY - 1, width: max(0, bounds.width - 44), height: 1).fill()
+        }
+        let repository = row.repository
+        let hasDetail = row.inboxStatus == nil && !repository.branch.isEmpty
+        let titleY = hasDetail ? bounds.midY - 8 : bounds.midY
+        let titleLimit = drawBadges(presentation, right: bounds.maxX - 68, y: titleY)
+        let title = Self.text(repository.name, font: Self.nameFont, color: Theme.primary, truncation: .end)
+        draw(title, x: 28, y: titleY, width: titleLimit - 28)
+        if hasDetail { drawDetail(row, left: 28, right: bounds.maxX - 68, y: bounds.midY + 9) }
+        draw(Self.chevron, x: bounds.maxX - 25, y: bounds.midY)
+    }
+
+    private func drawBadges(_ presentation: Presentation, right: CGFloat, y: CGFloat) -> CGFloat {
+        if let status = presentation.row.inboxStatus {
+            let count = status.count
+            let title = count.map { "\($0.formatted()) open" } ?? (status == .missing ? "No inbox" : "—")
+            let label = Self.text(title, font: Self.badgeFont, color: (count ?? 0) > 0 ? Theme.blue : Theme.secondary)
+            let x = right - label.width
+            draw(label, x: x, y: y)
+            return x - 8
+        }
+        var cursor = right
+        for status in RepositoryIssueStatus.allCases.reversed() {
+            guard let count = presentation.counts[status], count > 0 else { continue }
+            let label = Self.text(count.formatted(), font: Self.badgeFont, color: status.color)
+            let width = label.width + 25
+            cursor -= width
+            NSColor(Theme.control).setFill()
+            NSBezierPath(roundedRect: NSRect(x: cursor, y: y - 10, width: width, height: 20), xRadius: 10, yRadius: 10).fill()
+            draw(Self.badges[status], x: cursor + 6, y: y)
+            draw(label, x: cursor + 19, y: y)
+            cursor -= 4
+        }
+        return cursor - 4
+    }
+
+    private func drawDetail(_ row: RepositoryListRow, left: CGFloat, right: CGFloat, y: CGFloat) {
+        let repository = row.repository
+        let git: [(String, Int, Color, Bool)] = [
+            ("↓", repository.behind ?? 0, Theme.blue, !row.hasFreshRemoteComparison),
+            ("↑", repository.ahead ?? 0, Theme.blue, !row.hasFreshRemoteComparison),
+            ("●", repository.changedFileCount, Theme.amber, false)
+        ]
+        var cursor = right
+        for (symbol, count, color, provisional) in git.reversed() where count > 0 {
+            let label = Self.text(count.formatted() + (provisional ? "?" : ""), font: Self.badgeFont, color: Theme.secondary)
+            let marker = Self.text(symbol, font: Self.badgeFont, color: color)
+            let width = label.width + marker.width + 3
+            cursor -= width
+            draw(marker, x: cursor, y: y)
+            draw(label, x: cursor + marker.width + 3, y: y)
+            cursor -= 7
+        }
+        var available = cursor - left
+        if let counts = row.githubCounts {
+            let labels = [counts.stars, counts.forks].map {
+                Self.text($0.formatted(.number.notation(.compactName)), font: Self.countFont, color: Theme.secondary)
             }
-        }
-        .font(.system(size: 11)).monospacedDigit().fixedSize()
-        .help(status.description)
-        .accessibilityLabel(status.description)
-    }
-
-    private func branchLine() -> some View {
-        HStack(spacing: 4) {
-            if repository.branch != "main" {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10, weight: .medium))
-                Text(repository.branch)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(repository.branch)
-                    .layoutPriority(1)
+            let countWidth = labels.reduce(CGFloat.zero) { $0 + $1.width + 18 }
+            let branchWidth = repository.branch == "main" ? 0 : min(available, max(27, available - countWidth))
+            var x = left + branchWidth
+            for (image, label) in zip([Self.star, Self.branch], labels) where x + label.width + 13 <= cursor {
+                draw(image, x: x, y: y)
+                draw(label, x: x + 13, y: y)
+                x += label.width + 18
             }
-            if let githubCounts {
-                HStack(spacing: 6) {
-                    Label(githubCounts.stars.formatted(.number.notation(.compactName)), systemImage: "star")
-                    Label(githubCounts.forks.formatted(.number.notation(.compactName)), systemImage: "arrow.triangle.branch")
-                }
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundStyle(Theme.secondary)
-                .fixedSize()
-                .help(githubCountsDescription)
-            }
-            Spacer(minLength: 2)
-            RepositoryGitStatus(repository: repository)
+            available = branchWidth
         }
-        .layoutPriority(-1)
-        .font(.system(size: 11.5))
-        .foregroundStyle(isSelected ? Theme.primary.opacity(0.85) : Theme.secondary)
+        if repository.branch != "main", available > 14 {
+            draw(Self.branch, x: left, y: y)
+            let name = Self.text(repository.branch, font: Self.detailFont, color: Theme.secondary, truncation: .middle)
+            draw(name, x: left + 14, y: y, width: available - 18)
+        }
     }
 
-    private var scanningHelp: String {
-        checkProgress.map {
-            "Scanning for issues: \($0.percentage)%, \($0.completed) of \($0.total) checks completed, \($0.remaining) remaining"
-        } ?? "Scanning for issues"
+    private static func symbol(_ name: String, size: CGFloat, color: Color) -> RowSymbol? {
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(
+            NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+                .applying(.init(hierarchicalColor: NSColor(color)))) else { return nil }
+        return RowSymbol(image)
     }
 
-    private var activityDescription: String {
-        if let inboxStatus { return inboxStatus.description }
-        var descriptions = RepositoryIssueStatus.allCases.compactMap { status -> String? in
-            guard let count = statusCounts[status], count > 0 else { return nil }
-            return "\(status.title): \(count)"
+    private static func text(_ string: String, font: NSFont, color: Color,
+                             truncation: CTLineTruncationType? = nil) -> RowText {
+        let textColor = textColors[color] ?? NSColor(color).cgColor
+        if truncation != nil {
+            return RowText(string, font: font, color: textColor, truncation: truncation)
         }
-        if githubCounts != nil { descriptions.insert(githubCountsDescription, at: 0) }
-        if isLoading { descriptions.append(scanningHelp) }
-        return descriptions.joined(separator: ", ")
+        let key = LabelKey(text: string, font: font, color: color)
+        if let line = labelLines[key] { return line }
+        let line = RowText(string, font: font, color: textColor, truncation: nil)
+        // Badge values repeat across repositories. Keep the shared cache bounded.
+        if labelLines.count < 256 { labelLines[key] = line }
+        return line
     }
 
-    private var githubCountsDescription: String {
-        guard let githubCounts else { return "" }
-        return "GitHub stars: \(githubCounts.stars.formatted()), forks: \(githubCounts.forks.formatted())"
+    private func draw(_ text: RowText, x: CGFloat, y: CGFloat, width: CGFloat? = nil) {
+        let available = width ?? text.width
+        guard available > 0, let context = NSGraphicsContext.current?.cgContext,
+              let line = text.line(fitting: available) else { return }
+        context.saveGState()
+        context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+        context.textPosition = CGPoint(x: x, y: (y + text.baselineOffset).rounded())
+        CTLineDraw(line, context)
+        context.restoreGState()
     }
 
-
-}
-
-private struct RepositoryScanProgressBackground: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var displayedFraction: Double
-    let isLoading: Bool
-    let progress: RepositoryCheckProgress?
-
-    init(isLoading: Bool, progress: RepositoryCheckProgress?) {
-        self.isLoading = isLoading
-        self.progress = progress
-        _displayedFraction = State(initialValue: min(1, max(0, progress?.fraction ?? 0)))
+    private func draw(_ symbol: RowSymbol?, x: CGFloat, y: CGFloat) {
+        guard let symbol, let context = NSGraphicsContext.current?.cgContext,
+              let bitmap = symbol.bitmap(at: window?.backingScaleFactor ?? 1) else { return }
+        let size = symbol.size
+        context.saveGState()
+        context.translateBy(x: x, y: (y - size.height / 2).rounded() + size.height)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(bitmap, in: CGRect(origin: .zero, size: size))
+        context.restoreGState()
     }
 
-    var body: some View {
-        GeometryReader { geometry in
-            Rectangle()
-                .fill(Theme.primary.opacity(0.08))
-                // Fetching and queued inspections have no completed checks yet.
-                // Keep a visible marker without inventing completed progress.
-                .frame(width: min(geometry.size.width, max(4, geometry.size.width * displayedFraction)))
-            .clipShape(Rectangle())
-            .opacity(isLoading ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: isLoading)
-        }
-        .onChange(of: progress?.fraction) { _, fraction in
-            // Keep the last width while a completed scan fades out.
-            if isLoading, let fraction { displayedFraction = min(1, max(0, fraction)) }
-        }
-        .onChange(of: isLoading) { _, isLoading in
-            if isLoading { displayedFraction = min(1, max(0, progress?.fraction ?? 0)) }
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
+    /// Each label fits one line. Measure the same shaped line that gets drawn.
+    private struct LabelKey: Hashable {
+        let text: String
+        let font: NSFont
+        let color: Color
     }
-}
 
-private struct StatusBadge: View {
-    let symbol: String
-    let value: Int
-    let color: Color
-    let label: String
+    private struct RowText {
+        private let line: CTLine
+        private let attributes: [NSAttributedString.Key: Any]
+        private let truncation: CTLineTruncationType?
+        let width: CGFloat
+        let baselineOffset: CGFloat
 
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: symbol)
-                .font(.system(size: symbol == "circle.fill" ? 8 : 11, weight: .medium))
-                .frame(width: 13)
-                .foregroundStyle(color)
-            Text(value.formatted())
-                .font(.system(size: 11, weight: .medium))
-                .monospacedDigit()
-                .foregroundStyle(Theme.primary)
+        init(_ text: String, font: NSFont, color: CGColor, truncation: CTLineTruncationType?) {
+            attributes = [.font: font, NSAttributedString.Key(kCTForegroundColorAttributeName as String): color]
+            self.truncation = truncation
+            line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            width = ceil(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+            baselineOffset = (ascent - descent) / 2
         }
-        .accessibilityLabel("\(value) \(label)")
-        .overlay {
-            NativeTooltip(text: "\(value) \(label)")
+
+        func line(fitting width: CGFloat) -> CTLine? {
+            guard width < self.width, let truncation else { return line }
+            let ellipsis = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
+            return CTLineCreateTruncatedLine(line, width, truncation, ellipsis)
+        }
+    }
+
+    /// Rasterize the small fixed symbol set once per display scale.
+    private final class RowSymbol {
+        private let image: NSImage
+        private var rasters: [CGFloat: CGImage] = [:]
+        var size: NSSize { image.size }
+
+        init(_ image: NSImage) { self.image = image }
+
+        func bitmap(at scale: CGFloat) -> CGImage? {
+            if let raster = rasters[scale] { return raster }
+            guard size.width > 0, size.height > 0 else { return nil }
+            let width = Int(ceil(size.width * scale))
+            let height = Int(ceil(size.height * scale))
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+            context.scaleBy(x: CGFloat(width) / size.width, y: CGFloat(height) / size.height)
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            image.draw(in: NSRect(origin: .zero, size: size))
+            let raster = context.makeImage()
+            rasters[scale] = raster
+            return raster
         }
     }
 }

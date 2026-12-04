@@ -25,4 +25,4 @@ cp Tools/VerifyInboxes.swift "$snapshot_directory/VerifyInboxes.swift"
 xcrun swiftc -parse-as-library -module-name RepoMan \
     -target "$(uname -m)-apple-macos27.0" \
     "${sources[@]}" "$snapshot_directory/VerifyInboxes.swift" -o "$build_directory/verify-inboxes"
-REPOMAN_SCREENSHOT_DIRECTORY="$capture_directory" "$build_directory/verify-inboxes" --demo --inboxes
+REPOMAN_SCREENSHOT_DIRECTORY="$capture_directory" "$build_directory/verify-inboxes" --demo --inboxes "$@"

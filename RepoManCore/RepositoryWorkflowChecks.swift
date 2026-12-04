@@ -64,16 +64,23 @@ enum WorkflowInspection {
         let toleratesFailure: Bool
         let uses: String?
         let inputs: [String: String]
-        let conditional: Bool
+        let jobConditional: Bool
+        let stepConditional: Bool
+        var conditional: Bool { jobConditional || stepConditional }
         var shell: String? = nil
     }
     static func isCurrentRepositoryCheckout(_ step: Step, repository: String?) -> Bool {
+        isSameRepositoryCheckout(step, repository: repository) &&
+            isCurrentWorkflowRef(step.inputs["ref"]) && !step.conditional
+    }
+    static func isSameRepositoryCheckout(_ step: Step, repository: String?) -> Bool {
         let declared = step.inputs["repository"]
         let same = declared == nil || declared == "${{ github.repository }}" ||
             (repository != nil && declared?.lowercased() == repository?.lowercased())
-        let ref = step.inputs["ref"]
-        return same && (ref == nil || ref == "" || ref == "${{ github.sha }}") &&
-            step.inputs["sparse-checkout"] == nil && !step.conditional
+        return same && step.inputs["sparse-checkout"] == nil
+    }
+    static func isCurrentWorkflowRef(_ ref: String?) -> Bool {
+        ref == nil || ref == "" || ref == "${{ github.sha }}"
     }
     static func lines(_ source: String) throws -> [Line] {
         var lines: [Line] = [], scalarIndent: Int?
@@ -107,19 +114,24 @@ enum WorkflowInspection {
         var unresolvedTarget = false
     }
 
-    static func lighthouseEvidence(_ lines: [Line]) throws -> LighthouseEvidence {
-        let unsupported = InspectionError.blocked("Unsupported Lighthouse workflow syntax.")
-        var evidence = LighthouseEvidence()
-        guard let trigger = lines.firstIndex(where: { $0.indent == 0 && $0.field == "on" }),
-              let jobsIndex = lines.firstIndex(where: { $0.indent == 0 && $0.field == "jobs" }) else { throw unsupported }
+    static func events(_ lines: [Line]) -> Set<String> {
+        let triggers = lines.indices.filter { lines[$0].indent == 0 && lines[$0].field == "on" }
+        guard triggers.count == 1, let trigger = triggers.first else { return [] }
         let triggerValue = lines[trigger].value
-        guard !triggerValue.hasPrefix("{") else { throw unsupported }
+        guard !triggerValue.hasPrefix("{") else { return [] }
         let triggerBlock = block(lines, trigger)
         let events = triggerValue.isEmpty
             ? fieldIndices(triggerBlock).map { triggerBlock[$0].field }
             : triggerValue.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).components(separatedBy: ",").compactMap {
                 InspectionConfig.scalar($0.trimmingCharacters(in: .whitespaces))
             }
+        return Set(events)
+    }
+    static func lighthouseEvidence(_ lines: [Line], readScript: (String) throws -> String? = { _ in nil }) throws -> LighthouseEvidence {
+        let unsupported = InspectionError.blocked("Unsupported Lighthouse workflow syntax.")
+        var evidence = LighthouseEvidence()
+        guard let jobsIndex = lines.firstIndex(where: { $0.indent == 0 && $0.field == "jobs" }) else { throw unsupported }
+        let events = events(lines)
         guard !events.isEmpty else { throw unsupported }
         // A reusable definition alone is not a workflow entrypoint.
         guard events.contains(where: { $0 != "workflow_call" }) else { return evidence }
@@ -127,6 +139,15 @@ enum WorkflowInspection {
         func disabled(_ fields: [Line]) -> Bool {
             guard let raw = InspectionConfig.scalar(fields.first(where: { $0.field == "if" })?.value) else { return false }
             return raw == "false" || CheckSupport.matches(raw, #"^\$\{\{\s*false\s*\}\}$"#)
+        }
+        func recordURL(_ url: String) {
+            guard !url.contains("$"), let parsed = URLComponents(string: url),
+                  parsed.scheme == "https", parsed.user == nil, parsed.password == nil,
+                  parsed.port == nil || parsed.port == 443, let host = parsed.host else {
+                evidence.unresolvedTarget = true
+                return
+            }
+            evidence.hosts.insert(host.lowercased())
         }
         func recordTargets(_ body: [Line], input: String, localBuild: Bool) throws {
             guard let with = fieldIndices(body).first(where: { body[$0].field == "with" }) else {
@@ -141,16 +162,7 @@ enum WorkflowInspection {
             }
             let raw = inputs[index].value
             let urls = raw.hasPrefix("|") ? block(inputs, index).map(\.text) : [InspectionConfig.scalar(raw) ?? raw]
-            for url in urls {
-                guard !url.isEmpty else { continue }
-                guard !url.contains("$"), let parsed = URLComponents(string: url),
-                      parsed.scheme == "https", parsed.user == nil, parsed.password == nil,
-                      parsed.port == nil || parsed.port == 443, let host = parsed.host else {
-                    evidence.unresolvedTarget = true
-                    continue
-                }
-                evidence.hosts.insert(host.lowercased())
-            }
+            for url in urls where !url.isEmpty { recordURL(url) }
         }
         func uses(_ fields: [Line], _ action: String) -> Bool {
             guard let reference = InspectionConfig.scalar(fields.first(where: { $0.field == "uses" })?.value),
@@ -188,10 +200,49 @@ enum WorkflowInspection {
                     } else if commands.contains(where: { CheckSupport.matches($0, autorun) }) {
                         evidence.unresolvedTarget = true
                     }
+                    guard let call = CheckSupport.captures(InspectionConfig.scalar(raw) ?? raw,
+                        #"^node\s+(?:\./)?([A-Za-z0-9_][A-Za-z0-9_./-]*\.m?js)$"#).first,
+                        !call[1].split(separator: "/").contains(".."),
+                        let env = fieldIndices(body).first(where: { body[$0].field == "env" }),
+                        body[env].value.isEmpty else { continue }
+                    let environment = block(body, env)
+                    let targets = fieldIndices(environment).filter { environment[$0].field == "LIGHTHOUSE_URL" }
+                    guard !targets.isEmpty else { continue }
+                    guard let source = try readScript(call[1]), lighthouseUsesEnvironmentURL(source) else { continue }
+                    guard targets.count == 1,
+                          WorkflowCoverage.normalizedDirectory(try workingDirectory(properties) ?? ".") == ".",
+                          !fields.contains(where: { $0.field == "defaults" }),
+                          !lines.contains(where: { $0.indent == 0 && $0.field == "defaults" }) else {
+                        evidence.unresolvedTarget = true
+                        continue
+                    }
+                    recordURL(InspectionConfig.scalar(environment[targets[0]].value) ?? "")
                 }
             }
         }
         return evidence
+    }
+
+    private static func lighthouseUsesEnvironmentURL(_ source: String) -> Bool {
+        // Retain quoted import specifiers; ignore comments and template literal text.
+        let patterns = #"/\*[\s\S]*?\*/|//[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\[\s\S]|[^\x60\\])*\x60"#
+        guard let literals = try? NSRegularExpression(pattern: patterns) else { return false }
+        let code = NSMutableString(string: source)
+        let matches = literals.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        for match in matches.reversed() {
+            let text = (source as NSString).substring(with: match.range)
+            if text.hasPrefix("/") || text.hasPrefix("`") {
+                code.replaceCharacters(in: match.range, with: text.contains("\n") ? "\n" : " ")
+            }
+        }
+        let statements = code as String
+        let importLighthouse = #"(?m)^[ \t]*(?:import\s+lighthouse\s+from\s+['"]lighthouse['"]|const\s+lighthouse\s*=\s*\(await\s+import\(['"]lighthouse['"]\)\)\.default)\s*;?[ \t]*$"#
+        guard CheckSupport.matches(statements, importLighthouse) else { return false }
+        let argument = #"process\.env\.LIGHTHOUSE_URL"#
+        let binding = #"(?m)^[ \t]*const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:auditUrl\(\s*)?"# + argument + #"\b"#
+        let targets = [argument] + CheckSupport.captures(statements, binding).map { $0[1] }
+        let invocation = #"(?m)^[ \t]*(?:const\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?await\s+lighthouse\(\s*(?:"#
+        return CheckSupport.matches(statements, invocation + targets.joined(separator: "|") + #")\s*[,)]"#)
     }
 
     private static func fieldIndices(_ lines: [Line]) -> [Int] {
@@ -252,6 +303,7 @@ enum WorkflowInspection {
             guard jobs[index].value.isEmpty else { throw InspectionError.blocked("Inline jobs require manual review.") }
             let job = block(jobs, index)
             let fieldIndent = job.first?.indent ?? jobIndent + 2
+            let jobConditional = job.contains { $0.indent == fieldIndent && $0.field == "if" }
             let tolerates = try failurePolicy(job, indent: fieldIndent)
             guard let stepsIndex = job.firstIndex(where: { $0.indent == fieldIndent && $0.field == "steps" }) else { continue }
             guard job[stepsIndex].value.isEmpty || job[stepsIndex].value == "[]" else { throw InspectionError.blocked("Inline workflow steps require manual review.") }
@@ -281,7 +333,8 @@ enum WorkflowInspection {
                     let value = content[withIndex].value
                     let relevant = selectedKeys == nil || selectedKeys!.contains(where: { value.contains($0) })
                     guard value.isEmpty || !relevant else { throw InspectionError.blocked("Inline workflow action inputs need manual review.") }
-                    let fields = block(content, withIndex).filter { $0.indent == stepIndent + 4 && (selectedKeys == nil || selectedKeys!.contains($0.field)) }
+                    let inputLines = block(content, withIndex)
+                    let fields = fieldIndices(inputLines).map { inputLines[$0] }.filter { selectedKeys?.contains($0.field) ?? true }
                     guard fields.allSatisfy({ !$0.value.hasPrefix("|") && !$0.value.hasPrefix(">") }) else {
                         throw InspectionError.blocked("Unsupported workflow action input syntax.")
                     }
@@ -292,7 +345,7 @@ enum WorkflowInspection {
                 }
                 result.append(Step(job: jobs[index].field, label: label, commands: commands, workingDirectory: try workingDirectory(properties) ?? jobDirectory,
                                    toleratesFailure: failure, uses: uses, inputs: inputs,
-                                   conditional: job.contains { $0.indent == fieldIndent && $0.field == "if" } || properties.contains { $0.field == "if" },
+                                   jobConditional: jobConditional, stepConditional: properties.contains { $0.field == "if" },
                                    shell: InspectionConfig.scalar(properties.first { $0.field == "shell" }?.value ?? defaults.first { $0.field == "shell" }?.value ?? global.first { $0.field == "shell" }?.value)))
             }
         }

@@ -128,6 +128,7 @@ public enum RepositoryChecker {
     public static func run(at url: URL, checkIDs: Set<String> = [], remote: Bool = false, fetch: Bool = false,
                            checkerVersion: String = "development", comparisonBase: String? = nil) async throws -> RepositoryCheckReport {
         let standard = RepositoryIssueCatalog.standardChecks + RepositoryIssueCatalog.coverageCompatibilityChecks
+            + RepositoryIssueCatalog.rootFileCompatibilityChecks
         let unknown = checkIDs.subtracting(standard.map(\.id))
         guard unknown.isEmpty else { throw InspectionError.blocked("Unknown check IDs: " + unknown.sorted().joined(separator: ", ")) }
         let requested = checkIDs.isEmpty ? RepositoryIssueCatalog.standardChecks : standard.filter { checkIDs.contains($0.id) }
@@ -175,10 +176,10 @@ public enum RepositoryChecker {
                 check.id == RepositoryReleaseAgeChecks.id ? RepositoryReleaseAgeChecks.checks(base: base, record: { capture.record($0) })[0] : check
             }
         }
-        var snapshot = try GitRepositoryScanner.scan(root, includeDetails: false)
+        var snapshot = try GitRepositoryScanner.scan(root, includeDetails: false, loadLocalStaleBranchPolicy: false)
         snapshot.fetchedAt = fetchedAt
         snapshot.fetchError = fetchError
-        let report = await RepositoryIssueCatalog(checks: selected).inspect(snapshot, forceRefresh: true)
+        let report = await RepositoryIssueCatalog(checks: selected).inspect(snapshot, forceRefresh: true, remoteOwnerPolicy: remote)
         return RepositoryCheckReport(report, head: head, checkerVersion: checkerVersion, skipped: skipped,
                                      dependencyComparison: capture.value, dependencyVulnerabilities: vulnerabilities.value)
     }

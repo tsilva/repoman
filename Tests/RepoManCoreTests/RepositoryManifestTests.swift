@@ -53,9 +53,18 @@ final class RepositoryManifestTests: XCTestCase {
     func testMalformedDuplicateAndUnsupportedVersionsCannotSupplyPolicy() throws {
         for source in [#"{"version":2}"#, #"{"version":true}"#, #"{"version":1,"version":1}"#,
                        #"{"exceptions":{"a":{"subject":"first","\u0073ubject":"second"}}}"#,
-                       #"{"ci":{"components":[]},"ci":{}}"#, "[]", "{"] {
+                       #"{"ci":{"components":[]},"ci":{}}"#,
+                       #"{"$comments":{"version":"Manifest format version."}}"#, "[]", "{"] {
             try write(source)
             XCTAssertThrowsError(try RepositoryCheckPolicy.load(context()), source)
+        }
+    }
+
+    func testInvalidTelemetryDefaultsAndPrivatePrefixesAreRejected() throws {
+        for source in [#"{"websitePolicy":{"telemetryDefaults":{"unknown":"required"}}}"#,
+                       #"{"websitePolicy":{"telemetryDefaults":{"ga4":"unknown"}}}"#,
+                       #"{"privateNamePrefixes":["*"]}"#, #"{"privateNamePrefixes":["team-","TEAM-"]}"#] {
+            XCTAssertThrowsError(try OwnerCheckPolicy.validated(Data(source.utf8), source: "fixture/.github"), source)
         }
     }
 

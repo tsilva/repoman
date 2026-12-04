@@ -16,11 +16,8 @@ struct RepositoryIssuesView: View {
     private var synchronizationVisible: Bool {
         repository != nil && (checkID == nil || RepositoryIssueCatalog.synchronizationCheckIDs.contains(checkID!))
     }
-    private var issues: [RepositoryIssueListItem] {
-        allIssues.filter { !synchronizationVisible || !RepositoryIssueCatalog.synchronizationCheckIDs.contains($0.finding.checkID) }
-    }
     @ViewBuilder
-    private var synchronizationSection: some View {
+    private func synchronizationSection(_ issues: [RepositoryIssueListItem]) -> some View {
         if synchronizationVisible, let repository {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -30,16 +27,13 @@ struct RepositoryIssuesView: View {
                 }
                 Text(repository.synchronizationSummary).font(.system(size: 12)).foregroundStyle(Theme.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                ForEach(allIssues.filter { RepositoryIssueCatalog.synchronizationCheckIDs.contains($0.finding.checkID) }) { issue in
+                ForEach(issues) { issue in
                     issueRow(issue)
                 }
             }.padding(12)
             issueSeparator()
         }
     }
-    private var selected: RepositoryIssueListItem? { allIssues.first { $0.id == selectedIssueID } }
-    private func select(_ issue: RepositoryIssueListItem) { selectedIssueID = issue.id }
-    private func isSelected(_ issue: RepositoryIssueListItem) -> Bool { selected?.id == issue.id }
     private var isChecking: Bool {
         repository.map { store.loadingRepositoryIDs.contains($0.id) }
             ?? (store.isScanning || store.isFetching || !store.loadingRepositoryIDs.isEmpty)
@@ -49,11 +43,12 @@ struct RepositoryIssuesView: View {
             ?? store.repositories.flatMap { store.checks(in: $0) }
         return visible.filter { checkID == nil || $0.check.id == checkID }
     }
-    private var activeChecks: [RepositoryCheckListItem] { checks.filter { $0.status == .running } + checks.filter { $0.status == .queued } }
-
     @ViewBuilder
-    private var checkSections: some View {
+    private func checkSections(_ checks: [RepositoryCheckListItem]) -> some View {
         let skipped = checks.filter { $0.status == .skipped }
+        let running = checks.filter { $0.status == .running }
+        let queued = checks.filter { $0.status == .queued }
+        let activeChecks = running + queued
         if !skipped.isEmpty {
             Text("\(skipped.count) checks skipped by policy").font(.system(size: 11)).foregroundStyle(Theme.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -69,7 +64,7 @@ struct RepositoryIssuesView: View {
             issueSeparator()
             HStack(spacing: 8) {
                 Text("Checks in progress").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.primary)
-                Text("\(activeChecks.filter { $0.status == .running }.count) running · \(activeChecks.filter { $0.status == .queued }.count) queued")
+                Text("\(running.count) running · \(queued.count) queued")
                     .font(.system(size: 10)).foregroundStyle(Theme.secondary)
             }.padding(.horizontal, 12).padding(.top, 12).padding(.bottom, 6)
             ForEach(activeChecks) { check in
@@ -117,14 +112,23 @@ struct RepositoryIssuesView: View {
             .padding(.horizontal, 12).allowsHitTesting(false).accessibilityHidden(true)
     }
     private func issueRow(_ issue: RepositoryIssueListItem) -> some View {
-        Button { select(issue) } label: {
+        let isSelected = selectedIssueID == issue.id
+        return Button { selectedIssueID = issue.id } label: {
             RepositoryFindingRow(finding: issue.finding, isIncomplete: issue.isIncomplete)
                 .padding(12).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                .background(isSelected(issue) ? Theme.selection : .clear)
-        }.buttonStyle(.plain).accessibilityAddTraits(isSelected(issue) ? .isSelected : [])
+                .background(isSelected ? Theme.selection : .clear)
+        }.buttonStyle(.plain).accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     var body: some View {
+        let allIssues = self.allIssues
+        let checks = self.checks
+        let synchronizationIssues = synchronizationVisible
+            ? allIssues.filter { RepositoryIssueCatalog.synchronizationCheckIDs.contains($0.finding.checkID) } : []
+        let issueGroups = Dictionary(grouping: allIssues.filter {
+            !synchronizationVisible || !RepositoryIssueCatalog.synchronizationCheckIDs.contains($0.finding.checkID)
+        }, by: \.status)
+        let selected = allIssues.first { $0.id == selectedIssueID }
         HStack(alignment: .top, spacing: 12) {
             Panel {
                 HStack {
@@ -156,7 +160,7 @@ struct RepositoryIssuesView: View {
             } content: {
                 DashboardScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        synchronizationSection
+                        synchronizationSection(synchronizationIssues)
                         if allIssues.isEmpty && !isChecking {
                             VStack(spacing: 12) {
                                 if let repository, !store.hasIssueResults(for: repository) {
@@ -172,8 +176,7 @@ struct RepositoryIssuesView: View {
                             }.padding(24).frame(maxWidth: .infinity)
                         }
                         ForEach(RepositoryIssueStatus.allCases, id: \.self) { status in
-                            let items = issues.filter { $0.status == status }
-                            if !items.isEmpty {
+                            if let items = issueGroups[status] {
                                 Text(status.title).font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(status.color).padding(12)
                                 ForEach(items) { issue in
@@ -183,7 +186,7 @@ struct RepositoryIssuesView: View {
                                 }
                             }
                         }
-                        checkSections
+                        checkSections(checks)
                     }.padding(8).padding(.trailing, 12)
                 }
             }
@@ -264,25 +267,6 @@ extension RepositoryIssueStatus {
         }
     }
     var color: Color { self == .finding ? Theme.amber : Theme.secondary }
-}
-
-struct RepositoryIssueStatusBadges: View {
-    let counts: [RepositoryIssueStatus: Int]
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(RepositoryIssueStatus.allCases, id: \.self) { status in
-                if let count = counts[status], count > 0 {
-                    HStack(spacing: 4) {
-                        Image(systemName: status.symbol).font(.system(size: 9, weight: .medium))
-                        Text(count.formatted()).font(.system(size: 11, weight: .medium)).monospacedDigit()
-                    }.foregroundStyle(status.color).padding(.horizontal, 6).padding(.vertical, 3)
-                        .background(Theme.control, in: Capsule())
-                        .overlay { NativeTooltip(text: "\(status.title): \(count)") }
-                        .accessibilityElement(children: .ignore).accessibilityLabel("\(status.title): \(count)")
-                }
-            }
-        }.fixedSize()
-    }
 }
 
 struct RepositoryFindingDetail: View {

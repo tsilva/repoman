@@ -44,6 +44,19 @@ final class RepositoryListOptionsTests: XCTestCase {
         )
     }
 
+    func testStarredFirstKeepsBothGroupsInTheChosenOrder() {
+        let repositories = [snapshot("bravo"), snapshot("alpha"), snapshot("delta"), snapshot("charlie")]
+        let starred: Set<String> = [repositories[0].id, repositories[2].id, "/missing"]
+        let ascending = RepositorySort.name.repositories(repositories)
+        let descending = RepositorySort.name.repositories(repositories, ascending: false)
+
+        XCTAssertEqual(RepositorySort.starredFirst(ascending, starredIDs: starred).map(\.name),
+                       ["bravo", "delta", "alpha", "charlie"])
+        XCTAssertEqual(RepositorySort.starredFirst(descending, starredIDs: starred).map(\.name),
+                       ["delta", "bravo", "charlie", "alpha"])
+        XCTAssertEqual(RepositorySort.starredFirst(ascending, starredIDs: []), ascending)
+    }
+
     func testStatusSortsUseCountsAndAlphabeticalTies() {
         let repositories = [
             snapshot("zero"),
@@ -60,17 +73,6 @@ final class RepositoryListOptionsTests: XCTestCase {
                 sort.repositories(repositories, ascending: true).map(\.name),
                 ["zero", "alpha", "beta", "many"], sort.rawValue
             )
-        }
-    }
-
-    func testTrafficSortsKeepMissingCountsAfterZero() {
-        let repositories = [snapshot("unknown"), snapshot("zero"), snapshot("popular")]
-        let counts = ["zero": 0, "popular": 80]
-        for sort in [RepositorySort.activeUsersSevenDays, .activeUsersRealtime] {
-            XCTAssertEqual(sort.repositories(repositories, activeUsers: { counts[$0.name] }).map(\.name),
-                           ["zero", "popular", "unknown"])
-            XCTAssertEqual(sort.repositories(repositories, ascending: false, activeUsers: { counts[$0.name] }).map(\.name),
-                           ["popular", "zero", "unknown"])
         }
     }
 

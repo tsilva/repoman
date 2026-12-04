@@ -12,11 +12,17 @@ extension FocusedValues {
 
 struct WebsiteTrafficView: View {
     @ObservedObject var traffic: WebsiteTrafficStore
+    let hasSelection: Bool
     let isDemo: Bool
     @State private var sort: TrafficSort = .sessions
     @State private var ascending = false
     @State private var comparing = true
     @State private var expandedSite: String?
+
+    private struct LoadTarget: Equatable {
+        let repository: String?
+        let period: WebsiteTrafficPeriod
+    }
 
     private enum TrafficSort: String, CaseIterable {
         case website = "Website", users = "Users", sessions = "Sessions", change = "Change", engagement = "Engagement"
@@ -26,12 +32,20 @@ struct WebsiteTrafficView: View {
         TrafficScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 header
-                if let message = traffic.configurationMessage {
+                if !hasSelection {
+                    ContentUnavailableView("Select a repository", systemImage: "chart.xyaxis.line",
+                        description: Text("Choose a repository to load its website traffic."))
+                        .frame(height: 300)
+                } else if traffic.repository == nil {
+                    ContentUnavailableView("No website traffic configured", systemImage: "chart.xyaxis.line")
+                        .frame(height: 300)
+                } else if traffic.isRefreshing && traffic.visibleSites.isEmpty {
+                    ProgressView("Loading website traffic…").frame(maxWidth: .infinity).frame(height: 300)
+                } else if let message = traffic.configurationMessage {
                     ContentUnavailableView("Website traffic", systemImage: "chart.xyaxis.line", description: Text(message))
                         .frame(height: 300)
-                } else if traffic.visibleSites.isEmpty, traffic.scope != .all {
-                    ContentUnavailableView("No website traffic configured", systemImage: "chart.xyaxis.line",
-                        description: Text("Select another repository or choose All repositories."))
+                } else if traffic.visibleSites.isEmpty {
+                    ContentUnavailableView("No website traffic configured", systemImage: "chart.xyaxis.line")
                         .frame(height: 300)
                 } else {
                     summary
@@ -44,15 +58,11 @@ struct WebsiteTrafficView: View {
         }
         .foregroundStyle(Theme.primary)
         .background(Theme.background)
-        .onChange(of: traffic.scope) { _, _ in expandedSite = nil }
-        .task(id: traffic.period) {
+        .task(id: LoadTarget(repository: traffic.repository, period: traffic.period)) {
             expandedSite = nil
             await traffic.refresh(demo: isDemo)
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                await traffic.refresh(demo: isDemo)
-            }
         }
+        .onDisappear { traffic.cancelRefresh() }
         .accessibilityIdentifier("website-traffic-overview")
     }
 
@@ -421,10 +431,16 @@ private struct WebsiteTrafficBreakdown: View {
                 sources = [("Organic Search", 4210), ("Direct", 3180), ("Referral", 1820)]
                 pages = [("/", 6180), ("/library", 2410), ("/about", 840)]
             } else {
-                let result = await Task.detached(priority: .utility) {
+                let task = Task.detached(priority: .utility) {
                     Result { (try query.breakdown(period: period, dimension: "sessionDefaultChannelGroup"),
                               try query.breakdown(period: period, dimension: "landingPagePlusQueryString")) }
-                }.value
+                }
+                let result = await withTaskCancellationHandler {
+                    await task.value
+                } onCancel: {
+                    task.cancel()
+                }
+                guard !Task.isCancelled else { return }
                 switch result {
                 case .success(let values): sources = values.0; pages = values.1
                 case .failure: failed = true

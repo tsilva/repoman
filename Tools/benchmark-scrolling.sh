@@ -15,4 +15,4 @@ done
 cat RepoMan/RepositoryStore.swift Tools/BenchmarkScrolling.swift > "$build_dir/sources/RepositoryStore.swift"
 swiftc -O -whole-module-optimization -num-threads 4 -parse-as-library \
     "$build_dir"/sources/*.swift -o "$build_dir/benchmark-scrolling"
-"$build_dir/benchmark-scrolling" --demo
+"$build_dir/benchmark-scrolling" --demo "$@"

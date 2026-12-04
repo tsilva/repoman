@@ -3,16 +3,8 @@ import Foundation
 enum RepositoryHygieneChecks {
     static func checks() -> [RepositoryCheck] {
         [
-            CheckSupport.check("files.generatedTracked", "Generated files tracked", .setup, "trash.slash", inspect: { context, _ in
-                let directories = ["node_modules", "__pycache__", ".venv", "DerivedData", ".DS_Store", ".pytest_cache", ".mypy_cache", ".build", ".next", ".ruff_cache"]
-                let patterns = directories.flatMap { [":(glob)**/" + $0, ":(glob)**/" + $0 + "/**"] } + [":(glob)**/*.pyc", ":(glob)**/*.pyo"]
-                return try context.trackedPaths(matching: patterns).filter { path in
-                    let components = path.split(separator: "/").map(String.init)
-                    return components.contains { directories.contains($0) } || path.hasSuffix(".pyc") || path.hasSuffix(".pyo")
-                }.map { path in
-                    CheckSupport.finding(context, "files.generatedTracked", path, "Generated files tracked", "Git tracks \(path). Ignore rules do not remove files already in the index; review whether this is intentional.", .setup, "trash.slash")
-                }
-            }),
+            RepositoryCheck(id: "files.generatedTracked", title: "Generated and ignored files", category: .setup,
+                symbol: "trash.slash", evaluate: generatedAndIgnoredFiles),
             CheckSupport.check("git.oldStashes", "Old stashes", .git, "archivebox", inspect: { context, policy in
                 let output = try context.gitRead(["stash", "list", "--format=%H%x09%ct"])
                 let lines = String(decoding: output, as: UTF8.self).split(separator: "\n")
@@ -88,6 +80,40 @@ enum RepositoryHygieneChecks {
             })
         ]
     }
+
+    private static func generatedAndIgnoredFiles(_ context: RepositoryInspectionContext) throws -> RepositoryCheckResult {
+        let policy = try RepositoryCheckPolicy.load(context)
+        let directories = ["node_modules", "__pycache__", ".venv", "DerivedData", ".DS_Store", ".pytest_cache", ".mypy_cache", ".build", ".next", ".ruff_cache"]
+        let custom = policy.generatedFilePaths
+        let patterns = directories.flatMap { [":(glob)**/" + $0, ":(glob)**/" + $0 + "/**"] }
+            + [":(glob)**/*.pyc", ":(glob)**/*.pyo"] + custom.map { ":(literal)" + $0 }
+        var evidence: [String: String] = [:]
+        var gaps: [String] = []
+
+        do {
+            for path in try context.unignoredUntrackedPaths(matching: patterns) {
+                evidence[path] = "\(path) is a generated path that is missing an effective .gitignore rule."
+            }
+        } catch { gaps.append("Could not list untracked generated paths missing .gitignore coverage.") }
+        do {
+            for path in try context.trackedPaths(matching: patterns) {
+                evidence[path] = "Git tracks the generated path \(path). Keep generated paths out of the index and cover them with .gitignore."
+            }
+        } catch { gaps.append("Could not list tracked generated paths.") }
+        do {
+            for path in try context.trackedPathsIgnoredByGitignore() {
+                evidence[path] = "Git tracks \(path) even though it matches a repository .gitignore rule."
+            }
+        } catch { gaps.append("Could not list tracked paths matching repository .gitignore rules.") }
+
+        let candidates = evidence.sorted { $0.key < $1.key }.map { path, detail in
+            CheckSupport.finding(context, "files.generatedTracked", path, "Generated and ignored files", detail,
+                .setup, "trash.slash", severity: .blocked)
+        }
+        let findings = context.applyingExceptions(candidates, policy: policy)
+        return gaps.isEmpty ? .findings(findings) : .partial(findings, gaps.joined(separator: "\n"))
+    }
+
     private static func documentationPaths(_ context: RepositoryInspectionContext) throws -> [String] {
         let root = try CheckSupport.rootFiles(context)
         let paths = Set(root.filter { RepositoryIssueCatalog.isReadme($0) || $0 == "AGENTS.md" } + (try context.trackedPaths(matching: [":(glob)**/SKILL.md", ":(glob)docs/**/*.md"])).filter {

@@ -172,7 +172,7 @@ final class RepositoryBrandingCompatibilityTests: XCTestCase {
     private func record() throws -> [String: Any] {
         ["version": 1, "profiles": ["web", "apple"],
          "sources": [["path": "image-assets/source.png", "sha256": try digest("image-assets/source.png"),
-                      "model": "gpt-image-2.5-sunburst-2026-09-08", "generatedAt": "2026-11-03T12:00:00Z",
+                      "model": "codex/gpt-image-2.6", "generatedAt": "2026-11-03T12:00:00Z",
                       "evidence": "Synthetic parser fixture only; no actual generation claim"]],
          "exports": [try export("readme-logo", "logo.png"), try export("favicon", "assets/favicon-16.png"),
                      try export("social-preview", "assets/social.png"), try export("macos-app-icon", "macos/AppIcon.png")]]

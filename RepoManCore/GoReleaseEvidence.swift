@@ -71,10 +71,10 @@ enum GoReleaseEvidence {
                 let value = try page(await read(url), name: entry.name, version: entry.version, since: cursor, at: at)
                 if let seen = value.seen {
                     result.firstSeenAt = seen; result.evidenceURL = url.absoluteString
-                    let eligible = seen.addingTimeInterval(7 * 86_400)
+                    let eligible = seen.addingTimeInterval(Double(RepositoryReleaseAgeChecks.minimumAgeSeconds))
                     result.eligibleAt = eligible
                     if eligible <= at { result.ageEligible = true }
-                    else { result.unknownReason = "The Go index first observed this version within seven days; this does not establish its actual publication age." }
+                    else { result.unknownReason = "The Go index first observed this version within 48 hours; this does not establish its actual publication age." }
                     found = true; break
                 }
                 guard value.count == 2_000, let next = value.next, next > cursor else { break }

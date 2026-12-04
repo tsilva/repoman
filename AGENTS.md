@@ -29,16 +29,44 @@ Preserve the Swift request, environment and error guards for explicitly selected
 proxied GitHub access. API credentials, Git HTTPS/Keychain, GA4 and Vercel are
 separate flows; failed API access must not silently select a personal login.
 
+For agent-operated Vercel inventory, select the approved external reader through
+`REPOMAN_VERCEL_EXECUTABLE` and follow the root `.runbox.yaml` profile when present.
+Unavailable reviewed access must not fall back to the native personal CLI login.
+Keep this selection outside ordinary commands and application defaults.
+
 ## Behavior to preserve
 
 - Use one optional root `.repoman.json` for repository identity, website inventory and check policy. See `docs/repository-manifest.md`; keep naming tools aligned with its top-level `short-name`.
 - Discover only visible direct child repositories containing a `.git` file or directory. Exclude linked worktrees from the repository list; keep their details on the primary repository.
 - Keep repository inspection responsive: Git work runs off the main actor, and batches use at most four concurrent tasks.
 - Refresh may fetch remote-tracking refs, but must not merge, pull, push, or change working files in monitored repositories.
-- The Inboxes view is the explicit user-action exception: a checkbox, todo reorder drop or Undo may edit only the selected root `INBOX.md`, with revision and file-safety checks. Completion changes only the checkbox marker; reordering moves complete task blocks within the same heading and preserves other sections. Inbox inspection and refresh remain read-only. Keep inbox todos separate from detected issues.
-- Keep Repositories, Traffic and Inboxes as peer modes. Preserve GA4 traffic reports, traffic-based repository sorting and their independent refresh behavior when extending navigation. Keep traffic figures out of repository sidebar rows.
+- The Inboxes view supports explicit checkbox, reorder, add and Undo actions on the selected repository's root `INBOX.md`, with revision and file-safety checks. The first Add can create an untracked, ignored inbox and append a missing `/INBOX.md` rule to the root `.gitignore`. Completion changes only the checkbox marker. Reordering moves complete task blocks within the same heading. Adding preserves existing source content. Inbox inspection and refresh remain read-only. Keep inbox todos separate from detected issues.
+- Keep Repositories, Traffic and Inboxes as peer modes. Load GA4 reports on demand in the Traffic view for the selected repository. Keep traffic figures out of repository sidebar rows.
 - GA4 automatic renewal is an explicitly installed Mac-side service using `Tools/install-traffic-renewal.py` and the already-approved `ga4-reporting` / `ga4-realtime` broker profiles. RepoMan and its readers never retrieve tokens or renew administrator logins. Preserve an authorized standing renewal service during ordinary reporting cleanup; disabling it requires a user request. See `docs/website-checks.md` for setup, status and removal.
 - Preserve useful local status when a remote fetch fails, and keep Git prompts and operations bounded by timeouts.
+
+## Owner defaults in `.github`
+
+Maintain the owner's commented settings in `.repoman.yaml` at the root of the
+`tsilva/.github` checkout. RepoMan reads the generated `.repoman.json` there.
+Keep the YAML companion in that checkout and make policy and comment edits there.
+From the `.github` checkout root, regenerate and verify the JSON after every
+edit. Keep both files together in any policy change.
+
+```sh
+render_repoman_json() {
+  ruby --disable=gems -ryaml -rjson -e 'puts JSON.pretty_generate(YAML.safe_load(File.read(".repoman.yaml")))'
+}
+(
+  set -e
+  tmp=$(mktemp .repoman.json.XXXXXX)
+  trap 'rm -f -- "$tmp"' EXIT
+  render_repoman_json > "$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" .repoman.json
+)
+render_repoman_json | diff -u .repoman.json -
+```
 
 ## Shared release procedure
 

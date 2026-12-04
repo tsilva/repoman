@@ -12,11 +12,33 @@ spec.loader.exec_module(audit)
 
 
 class DomainAuditTests(unittest.TestCase):
+    def test_team_discovery_uses_the_same_selected_external_executor(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.dict("os.environ", {"REPOMAN_VERCEL_EXECUTABLE": "/usr/bin/true"}), patch("sys.argv", ["audit", "--root", folder]), patch.object(audit, "audit", return_value=[]), patch.object(audit, "command", return_value=json.dumps({"teams": [{"slug": "fixture-team"}]})) as command:
+                self.assertEqual(audit.main(), 0)
+                command.assert_called_once_with(["/usr/bin/true", "teams", "ls", "--format", "json"])
+
+    def test_external_executor_preserves_api_arguments(self):
+        with patch.dict("os.environ", {"REPOMAN_VERCEL_EXECUTABLE": "/usr/bin/true"}), patch.object(audit, "command", return_value="{}") as command:
+            self.assertEqual(audit.vercel_api("/v2/teams", "fixture-team"), {})
+            command.assert_called_once_with([
+                "/usr/bin/true", "api", "/v2/teams", "--scope", "fixture-team", "--paginate", "--raw"
+            ])
+
+    def test_invalid_external_executor_does_not_fall_back_to_login(self):
+        with patch.dict("os.environ", {"REPOMAN_VERCEL_EXECUTABLE": "relative"}), patch.object(audit, "command") as command:
+            with self.assertRaises(RuntimeError):
+                audit.vercel_api("/v2/teams", "fixture-team")
+            command.assert_not_called()
+
     def test_single_json_manifest_covers_sites_without_interpreting_check_policy(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = json.dumps({"version": 1, "short-name": "app", "github-url": None,
                 "ci": {"components": [{"path": ".", "requires": ["test"]}]},
+                "privateNamePrefixes": ["private-"],
+                "websitePolicy": {"telemetryDefaults": {"ga4": "required", "sentry": "required"}},
+                "requiredFiles": [{"name": "README", "names": ["README.md"]}],
                 "websites": {"app.tsilva.eu": {"url": "https://app.tsilva.eu/",
                     "sentry-expectation": "optional", "sentry-exception-reason": 'Reviewed "server" capture.'}}})
             manifest = root / ".repoman.json"
@@ -29,6 +51,7 @@ class DomainAuditTests(unittest.TestCase):
             root = Path(directory)
             (root / ".repo-metadata.toml").write_text('domains=["app.tsilva.eu"]')
             for source in ['{', '{"version":true}', '{"version":1,"version":1}',
+                           '{"$comments":{"version":"Manifest format version."}}',
                            '{"websites":[]}', '{"websites":{"app.tsilva.eu":{"url":true}}}']:
                 (root / ".repoman.json").write_text(source)
                 self.assertEqual(audit.compare_metadata(root, ["app.tsilva.eu"])[0], "invalid-metadata")

@@ -59,9 +59,9 @@ Each synthetic file contained `let value = 42 // Ordinary source code to inspect
 
 For the separate Traffic overview, see [Traffic rendering](#traffic-rendering).
 
-The sidebar uses an `NSTableView` with fixed 52-point rows and independently hosted SwiftUI row contents. AppKit reuses the row views and owns the themed scrollbar's tracking. Issue badges are calculated for visible rows, and unchanged row contents are retained when other repositories update.
+The sidebar uses an `NSTableView` with fixed 52-point rows. AppKit reuses the cells, renders the star buttons, and tracks the scrollbar. When visible row content changes, RepoMan rasterizes it directly into the layer's backing image. It reuses fixed symbols at each display scale and keeps a bounded cache of shaped badge text. Moving an unchanged row reuses its image. The store reuses issue lists and badge counts until the repository's inspection result, check preferences, or remote freshness changes.
 
-Inspection progress is published in 100 ms batches. Each batch retains the latest cumulative report for each repository and loading token. Final scan results still apply immediately. Folder changes discard pending batches, and finished loading tokens cannot restore stale progress.
+Overview snapshots and inspection progress are published in 100 ms batches. Replacing a snapshot at the same path keeps its position unless its display name changes. Progress batches retain the latest cumulative report for each repository and loading token. Final results are applied when the operation completes. Folder changes discard pending batches, and finished loading tokens cannot restore stale progress.
 
 GitHub star and fork counts use a separate persistent cache shared by clones of the same GitHub repository. Known counts appear as soon as the local scan identifies the remote. Counts become due for refresh after 24 hours; the app gathers newly discovered remotes briefly and queries up to 50 at a time through the existing GitHub CLI login. One batch runs at a time in the background, independently of inspection and manual Git refresh. Failed lookups keep the last known value and wait ten minutes before retrying.
 
@@ -71,7 +71,7 @@ Run the native UI benchmark on macOS with Xcode installed:
 Tools/benchmark-scrolling.sh
 ```
 
-It snapshots and compiles the current sources, opens a temporary demo window with 300 repositories, moves the native viewport through two scrolling passes, and includes deferred layout and drawing in each timing. It also checks native selection, repeated scrollbar dragging, progress delivery, and completed-load cleanup. No Git scans or network requests run. Repeat the built benchmark with `.build/scrolling-benchmark/benchmark-scrolling --demo`.
+It snapshots and compiles the current sources, opens a temporary demo window with 300 repositories, moves the native viewport through two scrolling passes, and includes deferred layout and drawing in each timing. It also checks native selection, repeated scrollbar dragging, star ordering, progress delivery, completed-load cleanup and coalescing of overview updates. No Git scans or network requests run. Repeat the built benchmark with `.build/scrolling-benchmark/benchmark-scrolling --demo`. Add `--report-only` to collect timings even when they exceed the display's frame budget.
 
 On October 1, 2026, the idle 95th-percentile scroll time fell from 14.97 ms to 5.94 ms with the same fixture and viewport. Scrolling while publishing inspection progress measured 6.74 ms after batching. The benchmark checks against the display's frame budget, which was 8.33 ms at 120 Hz on this machine. These timings include a 1 ms run-loop interval and describe this fixture, not every repository collection or hardware configuration.
 

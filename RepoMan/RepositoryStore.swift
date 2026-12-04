@@ -5,14 +5,28 @@ import OSLog
 
 @MainActor
 final class RepositoryStore: ObservableObject {
+    private static let starredRepositoryIDsKey = "starredRepositoryIDs"
+    private let starredRepositoryDefaults: UserDefaults
+    @Published private(set) var starredRepositoryIDs: Set<String>
     @Published private(set) var folder: URL?
-    @Published private(set) var repositories: [RepositorySnapshot] = []
+    private struct RepositoryListState: Equatable {
+        var repositories: [RepositorySnapshot] = []
+        var progress: [String: RepositoryCheckProgress] = [:]
+    }
+    @Published private var listState = RepositoryListState()
+    private(set) var repositories: [RepositorySnapshot] {
+        get { listState.repositories }
+        set { listState.repositories = newValue }
+    }
+    private(set) var repositoryCheckProgress: [String: RepositoryCheckProgress] {
+        get { listState.progress }
+        set { listState.progress = newValue }
+    }
     @Published private(set) var selectedPath: String?
     @Published private(set) var isScanning = false
     @Published private(set) var isFetching = false
     @Published private(set) var loadingRepositoryIDs: Set<String> = []
     private var repositoryLoads: [String: Set<UUID>] = [:]
-    @Published private(set) var repositoryCheckProgress: [String: RepositoryCheckProgress] = [:]
     private var checkProgressByLoad: [String: [UUID: RepositoryCheckProgress]] = [:]
     private struct CheckLoad {
         let checkIDs: Set<String>
@@ -31,9 +45,17 @@ final class RepositoryStore: ObservableObject {
     private var pendingProgress: [ProgressKey: PendingProgress] = [:]
     private var progressPublicationTask: Task<Void, Never>?
     private var progressSequence = 0
+    private var pendingOverview: [ScanResult] = []
+    private var overviewPublicationTask: Task<Void, Never>?
     @Published private(set) var errorMessage: String?
 
     private var inspectionReports: [String: RepositoryInspectionReport] = [:]
+    private struct IssuePresentation {
+        let isFresh: Bool
+        let items: [RepositoryIssueListItem]
+        let counts: [RepositoryIssueStatus: Int]
+    }
+    private var issuePresentations: [String: IssuePresentation] = [:]
     private nonisolated static let inspectionCache = RepositoryInspectionCache()
     private var scheduledOverviewTask: Task<Void, Never>?
     private static let countsCacheKey = "githubRepositoryCounts.v1"
@@ -41,24 +63,11 @@ final class RepositoryStore: ObservableObject {
     private var countsRefreshTask: Task<Void, Never>?
     private var countsRetryAfter: [String: Date] = [:]
     private var countsServiceRetryAfter = Date.distantPast
-    static let analyticsConfigurationURL = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/RepoMan/analytics.json")
-    @Published private(set) var analyticsConfigurationError = false
-    @Published private var trafficByRepository: [String: [GA4TrafficWindow: GA4TrafficReading]] = [:]
-    private struct TrafficCacheEntry {
-        let count: Int?
-        let observedAt: Date?
-        let retryAt: Date
-        let failed: Bool
-    }
-    private var trafficCache: [GA4TrafficQuery: TrafficCacheEntry] = [:]
-    private var trafficRefreshTask: Task<Void, Never>?
-    private var scheduledTrafficTask: Task<Void, Never>?
     private var started = false
     private var generation = UUID()
     let issueCatalog = RepositoryIssueCatalog()
-    @Published private(set) var ignoredChecks: [String: [String]] = UserDefaults.standard.dictionary(forKey: "ignoredRepositoryChecks") as? [String: [String]] ?? [:]
-    @Published private(set) var disabledChecks = Set(UserDefaults.standard.stringArray(forKey: "disabledRepositoryChecks") ?? [])
+    @Published private(set) var ignoredChecks = RepositoryStore.readIgnoredChecks()
+    @Published private(set) var disabledChecks = RepositoryStore.readDisabledChecks()
     @Published private(set) var excludedRepositoryPaths = UserDefaults.standard.stringArray(forKey: "excludedRepositoryPaths") ?? []
     var isQuittingForUpdate = false
     var updateUnavailableReason: String? {
@@ -70,7 +79,23 @@ final class RepositoryStore: ObservableObject {
         if let reason = updateUnavailableReason { throw AppUpdateError.message(reason) }
         isQuittingForUpdate = true
     }
-    let isDemo = ProcessInfo.processInfo.arguments.contains("--demo")
+    let isDemo: Bool
+
+    init(starredRepositoryDefaults: UserDefaults = .standard,
+         isDemo: Bool = ProcessInfo.processInfo.arguments.contains("--demo")) {
+        self.starredRepositoryDefaults = starredRepositoryDefaults
+        self.isDemo = isDemo
+        starredRepositoryIDs = isDemo ? [] : Set(starredRepositoryDefaults.stringArray(forKey: Self.starredRepositoryIDsKey) ?? [])
+    }
+
+    func toggleStar(for repository: RepositorySnapshot) {
+        var stars = starredRepositoryIDs
+        if stars.remove(repository.id) == nil { stars.insert(repository.id) }
+        starredRepositoryIDs = stars
+        if !isDemo {
+            starredRepositoryDefaults.set(stars.sorted(), forKey: Self.starredRepositoryIDsKey)
+        }
+    }
 
     var selectedRepository: RepositorySnapshot? {
         repositories.first { $0.id == selectedPath }
@@ -81,13 +106,22 @@ final class RepositoryStore: ObservableObject {
     }
 
     func issues(in repository: RepositorySnapshot) -> [RepositoryIssueListItem] {
-        guard !repository.branch.isEmpty else { return [] }
+        issuePresentation(for: repository)?.items ?? []
+    }
+
+    private func issuePresentation(for repository: RepositorySnapshot) -> IssuePresentation? {
+        guard !repository.branch.isEmpty else { return nil }
+        let report = inspectionReports[repository.id]
+        guard report != nil || isDemo else { return nil }
+        let isFresh = (report?.snapshot ?? repository).hasFreshRemoteComparison
+        if let presentation = issuePresentations[repository.id], presentation.isFresh == isFresh { return presentation }
         let disabled = disabledChecks.union(ignoredChecks[repository.id] ?? []).union(RepositoryIssueCatalog.activityCheckIDs)
-        let findings = inspectionReports[repository.id]?.findings(disabledChecks: disabled)
-            ?? (isDemo ? issueCatalog.findings(in: repository, disabledChecks: disabled) : [])
-        let items = RepositoryIssueListItem.items(findings: findings)
-        let incomplete = inspectionReports[repository.id].map { issueCatalog.incompleteItems(in: $0, disabledChecks: disabled) } ?? []
-        return items + incomplete
+        let findings = report?.findings(disabledChecks: disabled) ?? issueCatalog.findings(in: repository, disabledChecks: disabled)
+        let incomplete = report.map { issueCatalog.incompleteItems(in: $0, disabledChecks: disabled) } ?? []
+        let items = RepositoryIssueListItem.items(findings: findings) + incomplete
+        let presentation = IssuePresentation(isFresh: isFresh, items: items, counts: RepositoryIssueStatus.counts(in: items))
+        issuePresentations[repository.id] = presentation
+        return presentation
     }
 
     func checkObservation(for finding: RepositoryFinding) -> Date? {
@@ -120,6 +154,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func ignore(_ finding: RepositoryFinding) {
+        issuePresentations.removeValue(forKey: finding.repositoryID)
         var checks = Set(ignoredChecks[finding.repositoryID] ?? [])
         checks.insert(finding.checkID)
         ignoredChecks[finding.repositoryID] = checks.sorted()
@@ -127,11 +162,13 @@ final class RepositoryStore: ObservableObject {
     }
 
     func restoreChecks(for repository: RepositorySnapshot) {
+        issuePresentations.removeValue(forKey: repository.id)
         ignoredChecks.removeValue(forKey: repository.id)
         if !isDemo { UserDefaults.standard.set(ignoredChecks, forKey: "ignoredRepositoryChecks") }
     }
 
     func setCheck(_ id: String, enabled: Bool) {
+        issuePresentations.removeAll()
         if enabled { disabledChecks.remove(id) } else { disabledChecks.insert(id) }
         if !isDemo { UserDefaults.standard.set(disabledChecks.sorted(), forKey: "disabledRepositoryChecks") }
     }
@@ -152,13 +189,14 @@ final class RepositoryStore: ObservableObject {
         guard let folder else { return }
         let blacklist = RepositoryPathBlacklist(paths: paths, relativeTo: folder)
         repositories.removeAll { blacklist.contains($0.url) }
+        issuePresentations.removeAll()
         if !repositories.contains(where: { $0.id == selectedPath }) {
             selectedPath = repositories.first?.id
             if !isDemo { UserDefaults.standard.set(selectedPath, forKey: "selectedRepoPath") }
         }
         guard !isDemo else { return }
         // Invalidate in-flight results before discovering the newly allowed repositories.
-        discardPendingProgress()
+        discardPendingUpdates()
         generation = UUID()
         isScanning = false
         isFetching = false
@@ -166,7 +204,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func issueStatusCounts(in repository: RepositorySnapshot) -> [RepositoryIssueStatus: Int] {
-        RepositoryIssueStatus.counts(in: issues(in: repository))
+        issuePresentation(for: repository)?.counts ?? [:]
     }
 
     func start() {
@@ -180,13 +218,6 @@ final class RepositoryStore: ObservableObject {
                 let counts = GitHubRepositoryCounts(stars: [128, 0, 1_240, 67][index % 4], forks: [12, 0, 81, 4][index % 4])
                 return (key, GitHubRepositoryCountsEntry(counts: counts, fetchedAt: Date()))
             })
-            for (index, repository) in repositories.enumerated() {
-                guard let key = GA4TrafficConfiguration.repositoryKey(for: repository.remoteURL) else { continue }
-                trafficByRepository[key] = [
-                    .sevenDays: GA4TrafficReading(count: [436, 0, 1280, 92][index % 4], observedAt: Date(), isStale: false),
-                    .realtime: GA4TrafficReading(count: [8, 0, 24, 2][index % 4], observedAt: Date(), isStale: false)
-                ]
-            }
             selectedPath = repositories.first?.id
             if ProcessInfo.processInfo.arguments.contains("--check-progress") { startDemoCheckProgress() }
             return
@@ -205,13 +236,6 @@ final class RepositoryStore: ObservableObject {
                 await self.refreshOverview(in: folder)
             }
         }
-        scheduledTrafficTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
-                guard !Task.isCancelled, let self, !self.isQuittingForUpdate else { return }
-                self.refreshTraffic()
-            }
-        }
         if let savedPath = UserDefaults.standard.string(forKey: "monitoredFolder"),
            FileManager.default.fileExists(atPath: savedPath) {
             let savedFolder = URL(fileURLWithPath: savedPath, isDirectory: true)
@@ -224,78 +248,6 @@ final class RepositoryStore: ObservableObject {
     func counts(for repository: RepositorySnapshot) -> GitHubRepositoryCounts? {
         guard let key = GitHubRepositoryCountsQuery.key(for: repository.remoteURL) else { return nil }
         return githubCounts[key]?.counts
-    }
-
-    func traffic(for repository: RepositorySnapshot) -> [GA4TrafficWindow: GA4TrafficReading]? {
-        guard let key = GA4TrafficConfiguration.repositoryKey(for: repository.remoteURL) else { return nil }
-        return trafficByRepository[key]
-    }
-
-    private func refreshTraffic(force: Bool = false) {
-        guard !isDemo, !isQuittingForUpdate, trafficRefreshTask == nil, !repositories.isEmpty else { return }
-        let keys = Set(repositories.compactMap { GA4TrafficConfiguration.repositoryKey(for: $0.remoteURL) })
-        guard !keys.isEmpty else { return }
-        let url = Self.analyticsConfigurationURL
-        trafficRefreshTask = Task {
-            defer { trafficRefreshTask = nil }
-            let result = await Task.detached(priority: .utility) {
-                Result { try GA4TrafficConfiguration.load(from: url) }
-            }.value
-            guard !isQuittingForUpdate else { return }
-            let config = try? result.get()
-            let configurationFailed: Bool
-            if case .failure = result { configurationFailed = true }
-            else { configurationFailed = false }
-            if analyticsConfigurationError != configurationFailed {
-                analyticsConfigurationError = configurationFailed
-            }
-            let configuredKeys = keys.filter { config?.repositories[$0] != nil }
-            let bindings = Dictionary(uniqueKeysWithValues: configuredKeys.map { key in
-                (key, Dictionary(uniqueKeysWithValues: GA4TrafficWindow.allCases.compactMap { window in
-                    config?.query(for: key, window: window).map { (window, $0) }
-                }))
-            })
-            let queries = Set(bindings.values.flatMap(\.values))
-            trafficCache = trafficCache.filter { queries.contains($0.key) }
-            publishTraffic(bindings)
-            let now = Date()
-            let due = queries.filter { force || (trafficCache[$0]?.retryAt ?? .distantPast) <= now }
-                .sorted { ($0.window.refreshInterval, $0.propertyId) < ($1.window.refreshInterval, $1.propertyId) }
-            await withTaskGroup(of: (GA4TrafficQuery, Int?).self) { group in
-                var pending = due.makeIterator()
-                for _ in 0..<4 {
-                    guard let query = pending.next() else { break }
-                    group.addTask(priority: .utility) { (query, try? query.load()) }
-                }
-                for await (query, count) in group {
-                    guard !isQuittingForUpdate else { group.cancelAll(); continue }
-                    let now = Date()
-                    let previous = trafficCache[query]
-                    trafficCache[query] = TrafficCacheEntry(count: count ?? previous?.count,
-                        observedAt: count == nil ? previous?.observedAt : now,
-                        retryAt: now.addingTimeInterval(count == nil ? 300 : query.window.refreshInterval),
-                        failed: count == nil)
-                    publishTraffic(bindings)
-                    if let next = pending.next() {
-                        group.addTask(priority: .utility) { (next, try? next.load()) }
-                    }
-                }
-            }
-        }
-    }
-
-    private func publishTraffic(_ bindings: [String: [GA4TrafficWindow: GA4TrafficQuery]]) {
-        let now = Date()
-        let readings = bindings.mapValues { windows in
-            Dictionary(uniqueKeysWithValues: GA4TrafficWindow.allCases.map { window in
-                guard let query = windows[window], let entry = trafficCache[query], let observedAt = entry.observedAt else {
-                    return (window, GA4TrafficReading.unavailable)
-                }
-                return (window, GA4TrafficReading(count: entry.count, observedAt: observedAt,
-                    isStale: entry.failed || now.timeIntervalSince(observedAt) >= window.refreshInterval))
-            })
-        }
-        if readings != trafficByRepository { trafficByRepository = readings }
     }
 
     private func dueCountsKeys(at now: Date) -> [String] {
@@ -357,7 +309,7 @@ final class RepositoryStore: ObservableObject {
         panel.prompt = "Monitor Folder"
         panel.message = "Choose the folder containing your Git repositories."
         if panel.runModal() == .OK, let url = panel.url {
-            discardPendingProgress()
+            discardPendingUpdates()
             generation = UUID()
             isScanning = false
             isFetching = false
@@ -377,7 +329,7 @@ final class RepositoryStore: ObservableObject {
     func select(_ repository: RepositorySnapshot) {
         // Navigation uses cached findings; only refreshes should run repository checks.
         selectedPath = repository.id
-        UserDefaults.standard.set(repository.id, forKey: "selectedRepoPath")
+        if !isDemo { UserDefaults.standard.set(repository.id, forKey: "selectedRepoPath") }
     }
 
     func openSelectedRepositoryInTerminal() {
@@ -433,7 +385,6 @@ final class RepositoryStore: ObservableObject {
 
     func refreshAll() {
         guard let folder, !isDemo, !isScanning, !isFetching, !isQuittingForUpdate else { return }
-        refreshTraffic(force: true)
         Task { await refreshOverview(in: folder) }
     }
 
@@ -447,6 +398,7 @@ final class RepositoryStore: ObservableObject {
         Task {
             defer { endLoading(repository.url, token: loadingToken) }
             await WebsiteInventoryCache.shared.invalidate()
+            await RepositoryProductionDeliveryChecks.inventory.invalidate()
             let result: ScanResult
             result = await Task.detached(priority: .utility) {
                 await Self.inspect(repository.url, onProgress: onProgress)
@@ -486,11 +438,17 @@ final class RepositoryStore: ObservableObject {
         } else { repositoryLoads[url.path] = tokens }
     }
     private func updateCheckProgress(for path: String) {
+        var state = listState
+        updateCheckProgress(for: path, in: &state)
+        publish(state)
+    }
+
+    private func updateCheckProgress(for path: String, in state: inout RepositoryListState) {
         guard let loads = checkProgressByLoad[path], !loads.isEmpty else {
-            repositoryCheckProgress.removeValue(forKey: path)
+            state.progress.removeValue(forKey: path)
             return
         }
-        repositoryCheckProgress[path] = RepositoryCheckProgress(
+        state.progress[path] = RepositoryCheckProgress(
             completed: loads.values.reduce(0) { $0 + $1.completed },
             total: loads.values.reduce(0) { $0 + $1.total })
     }
@@ -524,47 +482,89 @@ final class RepositoryStore: ObservableObject {
         let updates = pendingProgress.values.sorted { $0.sequence < $1.sequence }
         pendingProgress.removeAll(keepingCapacity: true)
         progressPublicationTask = nil
+        var state = listState
+        var checksChanged = false
         for update in updates {
-            applyProgress(update.report, generation: update.generation, token: update.token,
-                          preservingFetchState: update.preservingFetchState, didFetch: update.didFetch)
+            let path = update.report.snapshot.id
+            guard generation == update.generation, repositoryLoads[path]?.contains(update.token) == true else { continue }
+            applyProgress(update.report, token: update.token, preservingFetchState: update.preservingFetchState,
+                          didFetch: update.didFetch, to: &state)
+            checksChanged = true
         }
+        publish(state, checksChanged: checksChanged)
     }
 
-    private func discardPendingProgress() {
+    private func discardPendingUpdates() {
         progressPublicationTask?.cancel()
         progressPublicationTask = nil
         pendingProgress.removeAll()
+        overviewPublicationTask?.cancel()
+        overviewPublicationTask = nil
+        pendingOverview.removeAll()
     }
 
-    private func applyProgress(_ report: RepositoryInspectionReport, generation currentGeneration: UUID,
-                               token: UUID, preservingFetchState: Bool, didFetch: Bool) {
+    private func applyProgress(_ report: RepositoryInspectionReport, token: UUID,
+                               preservingFetchState: Bool, didFetch: Bool, to state: inout RepositoryListState) {
         let path = report.snapshot.id
-        guard generation == currentGeneration, repositoryLoads[path]?.contains(token) == true else { return }
         checkProgressByLoad[path]?[token] = RepositoryCheckProgress(completed: report.results.count, total: report.checkOrder.count)
         checksByLoad[path]?[token]?.report = report
         // Keep previous findings until their detector finishes this inspection.
-        let results = (inspectionReports[path]?.results ?? [:]).merging(report.results) { _, fresh in fresh }
         let previous = inspectionReports[path]
+        let results = (previous?.results ?? [:]).merging(report.results) { _, fresh in fresh }
         let cached = Set((previous?.results ?? [:]).keys).subtracting(report.results.keys).union(report.cachedChecks)
         let dates = (previous?.completedAt ?? [:]).merging(report.completedAt) { _, fresh in fresh }
         let visibleReport = RepositoryInspectionReport(snapshot: report.snapshot, results: results, checkOrder: report.checkOrder,
                                                        cachedChecks: cached, completedAt: dates)
-        apply(ScanResult(url: report.snapshot.url, snapshot: report.snapshot, fetchError: report.snapshot.fetchError,
-                         didFetch: didFetch || report.snapshot.fetchedAt != nil, report: visibleReport),
-              preservingFetchState: preservingFetchState && report.snapshot.fetchedAt == nil && report.snapshot.fetchError == nil)
-        updateCheckProgress(for: path)
+        _ = apply(ScanResult(url: report.snapshot.url, snapshot: report.snapshot, fetchError: report.snapshot.fetchError,
+                             didFetch: didFetch || report.snapshot.fetchedAt != nil, report: visibleReport),
+                  preservingFetchState: preservingFetchState && report.snapshot.fetchedAt == nil && report.snapshot.fetchError == nil,
+                  to: &state)
+        updateCheckProgress(for: path, in: &state)
+    }
+
+    private func queueOverview(_ result: ScanResult) {
+        pendingOverview.append(result)
+        guard overviewPublicationTask == nil else { return }
+        overviewPublicationTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
+            self?.publishPendingOverview()
+        }
+    }
+
+    private func publishPendingOverview() {
+        overviewPublicationTask?.cancel()
+        overviewPublicationTask = nil
+        guard !pendingOverview.isEmpty else { return }
+        var state = listState
+        var checksChanged = false
+        for result in pendingOverview {
+            if apply(result, preservingFetchState: true, to: &state) { checksChanged = true }
+        }
+        pendingOverview.removeAll(keepingCapacity: true)
+        publish(state, checksChanged: checksChanged)
+    }
+
+    private func publish(_ state: RepositoryListState, checksChanged: Bool = false) {
+        if state != listState { listState = state }
+        else if checksChanged { objectWillChange.send() }
+        if selectedPath == nil, let first = state.repositories.first { selectedPath = first.id }
     }
 
     private func refreshOverview(in url: URL, clearFirst: Bool = false) async {
         guard !isScanning, !isFetching, !isQuittingForUpdate, folder == url else { return }
         let started = ContinuousClock.now
         defer { ScanTiming.record("overview", since: started) }
-        discardPendingProgress()
+        discardPendingUpdates()
         generation = UUID()
         let currentGeneration = generation
         isScanning = true
         errorMessage = nil
-        if clearFirst { repositories = []; inspectionReports = [:] }
+        if clearFirst {
+            repositories = []
+            inspectionReports.removeAll()
+            issuePresentations.removeAll()
+        }
         repositoryLoads = [:]
         loadingRepositoryIDs = []
         checkProgressByLoad = [:]
@@ -589,14 +589,16 @@ final class RepositoryStore: ObservableObject {
         }
 
         let paths = Set(urls.map(\.path))
-        repositories.removeAll { !paths.contains($0.id) }
+        var discovered = repositories.filter { paths.contains($0.id) }
         inspectionReports = inspectionReports.filter { paths.contains($0.key) }
-        let existing = Set(repositories.map(\.id))
-        repositories += urls.filter { !existing.contains($0.path) }.map { repoURL in
+        issuePresentations = issuePresentations.filter { paths.contains($0.key) }
+        let existing = Set(discovered.map(\.id))
+        discovered += urls.filter { !existing.contains($0.path) }.map { repoURL in
             RepositorySnapshot(url: repoURL, name: repoURL.lastPathComponent, branch: "", upstream: nil, remoteURL: nil,
                 ahead: nil, behind: nil, changes: [], staleBranches: [], worktrees: [], commits: [], detailsLoaded: false)
         }
-        repositories.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        discovered.sort(by: Self.nameOrder)
+        if discovered != repositories { repositories = discovered }
         if !repositories.contains(where: { $0.id == selectedPath }) { selectedPath = repositories.first?.id }
 
         await withTaskGroup(of: ScanResult.self) { group in
@@ -627,7 +629,7 @@ final class RepositoryStore: ObservableObject {
                         let checks = issueCatalog.checks.filter { !excluded.contains($0.id) }
                         let reusable = await Self.inspectionCache.reusableResults(for: snapshot, checks: checks)
                         guard generation == currentGeneration else { group.cancelAll(); break }
-                        inspectionReports.removeValue(forKey: snapshot.id)
+                        overview.replacesReport = true
                         if !reusable.isEmpty {
                             overview.report = RepositoryInspectionReport(snapshot: snapshot, results: reusable.mapValues(\.result),
                                 checkOrder: checks.map(\.id).filter { reusable[$0] != nil },
@@ -635,49 +637,82 @@ final class RepositoryStore: ObservableObject {
                         }
                     }
                 }
-                apply(overview, preservingFetchState: true)
+                queueOverview(overview)
             }
         }
         guard generation == currentGeneration else { return }
+        publishPendingOverview()
         if !repositories.contains(where: { $0.id == selectedPath }) { selectedPath = repositories.first?.id }
         isScanning = false
-        refreshTraffic()
     }
 
     private func apply(_ result: ScanResult, preservingFetchState: Bool) {
+        var state = listState
+        let checksChanged = apply(result, preservingFetchState: preservingFetchState, to: &state)
+        publish(state, checksChanged: checksChanged)
+    }
+
+    /// Replacing a snapshot at the same path keeps its position unless its display name changed.
+    private func apply(_ result: ScanResult, preservingFetchState: Bool, to state: inout RepositoryListState) -> Bool {
         if let folder,
-           RepositoryPathBlacklist(paths: excludedRepositoryPaths, relativeTo: folder).contains(result.url) { return }
+           RepositoryPathBlacklist(paths: excludedRepositoryPaths, relativeTo: folder).contains(result.url) { return false }
         guard var snapshot = result.snapshot else {
-            repositories.removeAll { $0.id == result.url.path && $0.branch.isEmpty }
+            state.repositories.removeAll { $0.id == result.url.path && $0.branch.isEmpty }
             errorMessage = "Could not read \(result.url.lastPathComponent): \(result.fetchError ?? "unknown Git error")"
-            return
+            return false
         }
-        let index = repositories.firstIndex(where: { $0.id == snapshot.id })
-        let previousRemote = index.flatMap { repositories[$0].remoteURL }
-        if let index {
+        let index = state.repositories.firstIndex(where: { $0.id == snapshot.id })
+        let previous = index.map { state.repositories[$0] }
+        var checksChanged = false
+        if result.replacesReport {
+            checksChanged = inspectionReports.removeValue(forKey: snapshot.id) != nil
+            issuePresentations.removeValue(forKey: snapshot.id)
+        }
+        if let previous {
             if preservingFetchState {
-                snapshot.fetchedAt = repositories[index].fetchedAt
-                snapshot.fetchError = repositories[index].fetchError
+                snapshot.fetchedAt = previous.fetchedAt
+                snapshot.fetchError = previous.fetchError
+                if snapshot.staleBranchAgeIsProvisional, previous.remoteURL == snapshot.remoteURL,
+                   let report = inspectionReports[snapshot.id] {
+                    let status = report.status(for: "git.staleBranches")
+                    if status == .passed || status == .findings {
+                        snapshot.applyStaleBranchAge(report.snapshot.staleBranchAgeDays)
+                    }
+                }
             } else {
                 snapshot.fetchedAt = result.didFetch && result.fetchError == nil
-                    ? Date() : repositories[index].fetchedAt
+                    ? Date() : previous.fetchedAt
                 snapshot.fetchError = result.fetchError
             }
-            repositories[index] = snapshot
         } else {
             snapshot.fetchError = result.fetchError
             snapshot.fetchedAt = result.didFetch && result.fetchError == nil ? Date() : nil
-            repositories.append(snapshot)
+        }
+        if snapshot != previous {
+            if let index, previous?.name == snapshot.name {
+                state.repositories[index] = snapshot
+            } else {
+                if let index { state.repositories.remove(at: index) }
+                let position = state.repositories.firstIndex { Self.nameOrder(snapshot, $0) } ?? state.repositories.endIndex
+                state.repositories.insert(snapshot, at: position)
+            }
+            if isDemo { issuePresentations.removeValue(forKey: snapshot.id) }
         }
         if let report = result.report {
             let freshReport = report.updatingSnapshot(snapshot, catalog: issueCatalog)
             inspectionReports[snapshot.id] = freshReport
+            issuePresentations.removeValue(forKey: snapshot.id)
+            checksChanged = true
         }
-        repositories.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if selectedPath == nil { selectedPath = repositories.first?.id }
-        if snapshot.remoteURL != previousRemote, let key = GitHubRepositoryCountsQuery.key(for: snapshot.remoteURL) {
+        if snapshot.remoteURL != previous?.remoteURL, let key = GitHubRepositoryCountsQuery.key(for: snapshot.remoteURL) {
             scheduleCountsRefresh(discoveredKey: key)
         }
+        return checksChanged
+    }
+
+    private static func nameOrder(_ left: RepositorySnapshot, _ right: RepositorySnapshot) -> Bool {
+        let order = left.name.localizedStandardCompare(right.name)
+        return order == .orderedSame ? left.id < right.id : order == .orderedAscending
     }
 
     private nonisolated static func inspect(
@@ -688,7 +723,7 @@ final class RepositoryStore: ObservableObject {
         var fetchError: String?
         do {
             var snapshot = try ScanTiming.measure("snapshot") {
-                try GitRepositoryScanner.scan(url)
+                try GitRepositoryScanner.scan(url, loadLocalStaleBranchPolicy: false)
             }
             let catalog = RepositoryIssueCatalog()
             if snapshot.remoteURL != nil {
@@ -696,27 +731,44 @@ final class RepositoryStore: ObservableObject {
                 do { try ScanTiming.measure("fetch") { try GitRepositoryScanner.fetch(url) } }
                 catch { fetchError = error.localizedDescription }
                 snapshot = try ScanTiming.measure("post-fetch snapshot") {
-                    try GitRepositoryScanner.scan(url)
+                    try GitRepositoryScanner.scan(url, loadLocalStaleBranchPolicy: false)
                 }
                 snapshot.fetchError = fetchError
                 snapshot.fetchedAt = fetchError == nil ? Date() : nil
             }
-            let disabled = Set(UserDefaults.standard.stringArray(forKey: "disabledRepositoryChecks") ?? [])
-            let ignored = UserDefaults.standard.dictionary(forKey: "ignoredRepositoryChecks") as? [String: [String]] ?? [:]
+            let disabled = readDisabledChecks()
+            let ignored = readIgnoredChecks()
             let inspectionStarted = ContinuousClock.now
             let report = await catalog.inspect(snapshot, cache: inspectionCache, forceRefresh: true,
-                excludingChecks: disabled.union(ignored[snapshot.id] ?? []), onProgress: onProgress)
+                excludingChecks: disabled.union(ignored[snapshot.id] ?? []), remoteOwnerPolicy: true, onProgress: onProgress)
             ScanTiming.record("inspection", since: inspectionStarted)
-            return ScanResult(url: url, snapshot: snapshot, fetchError: fetchError, didFetch: didFetch, report: report)
+            return ScanResult(url: url, snapshot: report.snapshot, fetchError: fetchError, didFetch: didFetch, report: report)
         } catch {
             return ScanResult(url: url, snapshot: nil, fetchError: error.localizedDescription, didFetch: didFetch)
         }
     }
 
+    private nonisolated static func readDisabledChecks() -> Set<String> {
+        mergedRootFilePreferences(UserDefaults.standard.stringArray(forKey: "disabledRepositoryChecks") ?? [])
+    }
+
+    private nonisolated static func readIgnoredChecks() -> [String: [String]] {
+        let saved = UserDefaults.standard.dictionary(forKey: "ignoredRepositoryChecks") as? [String: [String]] ?? [:]
+        return saved.mapValues { mergedRootFilePreferences($0).sorted() }.filter { !$0.value.isEmpty }
+    }
+
+    private nonisolated static func mergedRootFilePreferences(_ ids: [String]) -> Set<String> {
+        let oldIDs = Set(RepositoryIssueCatalog.rootFileCompatibilityChecks.map(\.id))
+        let saved = Set(ids)
+        var merged = saved.subtracting(oldIDs)
+        if oldIDs.isSubset(of: saved) { merged.insert(RepositoryIssueCatalog.requiredRootFilesCheckID) }
+        return merged
+    }
+
     private func startDemoCheckProgress() {
         guard let repository = repositories.first else { return }
         let active = ["docs.brokenLinks", "dependencies.safeguards", "dependencies.lockfileDrift", "github.description", "files.secrets"]
-        let passed = ["files.readme", "files.gitignore", "git.upstream", "git.checkoutIntegrity", "ci.coverage",
+        let passed = [RepositoryIssueCatalog.requiredRootFilesCheckID, "git.upstream", "git.checkoutIntegrity", "ci.coverage",
                       "ci.mutableActions", "files.projectReferences", "docs.brokenLinks"]
         let findings = issueCatalog.findings(in: repository).filter { !RepositoryIssueCatalog.activityCheckIDs.contains($0.checkID) }
         var results: [String: RepositoryCheckResult] = Dictionary(uniqueKeysWithValues: passed.map { ($0, .findings([])) })
@@ -725,6 +777,7 @@ final class RepositoryStore: ObservableObject {
         let report = RepositoryInspectionReport(snapshot: repository, results: results, checkOrder: order,
             runningCheckIDs: Set(active.prefix(2)))
         inspectionReports[repository.id] = report
+        issuePresentations.removeValue(forKey: repository.id)
         checksByLoad[repository.id] = [UUID(): CheckLoad(checkIDs: Set(order), report: report)]
         loadingRepositoryIDs.insert(repository.id)
         repositoryCheckProgress[repository.id] = RepositoryCheckProgress(completed: results.count, total: order.count)
@@ -801,6 +854,7 @@ private struct ScanResult: Sendable {
     let fetchError: String?
     let didFetch: Bool
     var report: RepositoryInspectionReport? = nil
+    var replacesReport = false
 }
 
 struct RepositoryCheckListItem: Identifiable {
@@ -817,9 +871,6 @@ struct RepositoryCheckListItem: Identifiable {
         case "git.checkoutIntegrity": return "Submodule and LFS checkout"
         case "git.oldStashes": return "Old stashes"
         case "git.unfinishedOperation": return "Git operation status"
-        case "files.readme": return "README file"
-        case "files.gitignore": return "Git ignore file"
-        case "files.license": return "License file"
         case "files.secrets": return "Exposed secrets"
         case "files.oversized": return "Tracked file sizes"
         case "files.mergeMarkers": return "Merge markers"

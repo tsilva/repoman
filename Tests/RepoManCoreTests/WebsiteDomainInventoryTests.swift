@@ -2,6 +2,39 @@ import XCTest
 @testable import RepoManCore
 
 final class WebsiteDomainInventoryTests: XCTestCase {
+    func testExplicitVercelExecutorIsUsedWithoutFallback() throws {
+        XCTAssertEqual(
+            try WebsiteDomainInventory.executable(environment: ["REPOMAN_VERCEL_EXECUTABLE": "/usr/bin/true"]).path,
+            "/usr/bin/true"
+        )
+        for selected in ["", "relative-command", "/does-not-exist", "/tmp"] {
+            XCTAssertThrowsError(try WebsiteDomainInventory.executable(environment: [
+                "REPOMAN_VERCEL_EXECUTABLE": selected, "PATH": "/opt/homebrew/bin"
+            ]))
+        }
+    }
+
+    func testVercelExecutorUsesOnlyItsSupportedArguments() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("RepoManVercel-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("vercel")
+        let script = """
+        #!/bin/sh
+        if [ "$#" -eq 3 ]; then
+            read -r input && exit 9
+        fi
+        printf '%s\\n' "$@"
+        """
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let arguments = ["api", "/v2/teams?limit=100", "--raw"]
+        let external = try WebsiteDomainInventory.run(arguments, environment: ["REPOMAN_VERCEL_EXECUTABLE": executable.path])
+        let native = try WebsiteDomainInventory.run(arguments, environment: ["PATH": directory.path])
+        XCTAssertEqual(String(decoding: external, as: UTF8.self).split(separator: "\n").map(String.init), arguments)
+        XCTAssertEqual(String(decoding: native, as: UTF8.self).split(separator: "\n").map(String.init), arguments + ["--non-interactive"])
+    }
+
     private func json(_ value: Any) throws -> Data {
         var object = value as! [String: Any]
         if object["pagination"] == nil { object["pagination"] = ["next":NSNull()] }
@@ -21,14 +54,14 @@ final class WebsiteDomainInventoryTests: XCTestCase {
             case "/v9/projects?limit=100&from=42":
                 return try json(["projects":[["id":"prj_cli"]], "pagination":["next":NSNull()]])
             case "/v9/projects/prj_old/domains?production=true&limit=100":
-                return try json(["domains":[["name":"SITE.tsilva.eu"], ["name":"site.vercel.app"],
+                return try json(["domains":[["name":"SITE.tsilva.eu", "verified":true], ["name":"site.vercel.app"],
                     ["name":"preview.vercel.app", "gitBranch":"feature"],
                     ["name":"staging.vercel.app", "customEnvironmentId":"env_staging"],
                     ["name":"unverified.vercel.app", "verified":false],
                     ["name":"preview.tsilva.eu", "gitBranch":"feature"],
                     ["name":"staging.tsilva.eu", "customEnvironmentId":"env_staging"]]])
             case "/v9/projects/prj_cli/domains?production=true&limit=100":
-                return try json(["domains":[["name":"cli.tsilva.eu", "gitBranch":NSNull()]]])
+                return try json(["domains":[["name":"cli.tsilva.eu", "gitBranch":NSNull(), "verified":true]]])
             default: XCTFail("Unexpected endpoint"); return try json([:])
             }
         }

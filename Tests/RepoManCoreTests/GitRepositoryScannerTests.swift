@@ -3,6 +3,43 @@ import XCTest
 @testable import RepoManCore
 
 final class GitRepositoryScannerTests: XCTestCase {
+    func testSharedStaleBranchAgeAndGeneratedPathsApplyToOverviewAndChecks() async throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let root = parent.appendingPathComponent("project"), shared = parent.appendingPathComponent(".github")
+        for (checkout, remote) in [(root, "project"), (shared, ".github")] {
+            try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: true)
+            try git(["init", "-b", "main"], in: checkout)
+            try git(["remote", "add", "origin", "https://github.com/fixture/\(remote).git"], in: checkout)
+        }
+        try #"{"staleBranchAgeDays":5,"generatedFilePaths":["build-data"]}"#.write(
+            to: shared.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        try git(["commit", "--allow-empty", "-m", "Fixture"], in: root, committerDate: "2026-01-01T00:00:00Z")
+        try git(["branch", "old-work"], in: root)
+        for directory in ["build-data", "build-data-extra", ".next"] {
+            let path = root.appendingPathComponent(directory)
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+            try "fixture".write(to: path.appendingPathComponent("cache"), atomically: true, encoding: .utf8)
+        }
+        try git(["add", "-f", "build-data", "build-data-extra", ".next"], in: root)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-01-11T00:00:00Z"))
+        let ids = ["git.staleBranches", "files.generatedTracked"]
+        let catalog = RepositoryIssueCatalog(checks: RepositoryIssueCatalog.standardChecks.filter { ids.contains($0.id) })
+        let snapshot = try GitRepositoryScanner.scan(root, now: now)
+        XCTAssertEqual(snapshot.staleBranches, ["old-work"])
+        let report = await catalog.inspect(snapshot)
+        XCTAssertEqual(report.snapshot.staleBranches, snapshot.staleBranches)
+        XCTAssertTrue(report.findings().first { $0.checkID == "git.staleBranches" }?.evidence.contains("5 days") == true)
+        XCTAssertEqual(Set(report.findings().filter { $0.checkID == "files.generatedTracked" }.map(\.subject)), ["build-data/cache", ".next/cache"])
+
+        try #"{"staleBranchAgeDays":90,"generatedFilePaths":[]}"#.write(
+            to: root.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        let overridden = try GitRepositoryScanner.scan(root, now: now)
+        XCTAssertTrue(overridden.staleBranches.isEmpty)
+        let localReport = await catalog.inspect(overridden)
+        XCTAssertEqual(localReport.findings().map(\.subject), [".next/cache"])
+    }
+
     func testLastActivityUsesHEADCommitterDateInFullAndSummaryScans() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

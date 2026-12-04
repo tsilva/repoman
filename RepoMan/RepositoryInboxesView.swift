@@ -18,6 +18,7 @@ struct RepositoryInboxesView: View {
     @State private var draggedTask: InboxTaskDrag?
     @State private var dropTarget: InboxTaskDropTarget?
     @State private var rowHeights: [String: CGFloat] = [:]
+    @State private var taskScroll = ScrollPosition(edge: .top)
 
     private func key(_ task: RepositoryInboxTask, _ entry: RepositoryInboxStore.Entry) -> String { "\(entry.id):\(task.id)" }
 
@@ -25,25 +26,17 @@ struct RepositoryInboxesView: View {
         inboxes.entries.filter { repositoryID == nil || $0.id == repositoryID }
     }
 
-    private func tasks(_ entry: RepositoryInboxStore.Entry) -> [RepositoryInboxTask] {
-        (entry.document?.tasks ?? []).filter {
-            (inboxes.showAll || !$0.isComplete || inboxes.recentlyCompleted.contains(key($0, entry)))
-                && (inboxes.search.isEmpty || "\(entry.name) \($0.title) \($0.notes)".localizedCaseInsensitiveContains(inboxes.search))
-        }
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             header.padding(24)
-            taskList.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 24).padding(.bottom, 20)
+            taskPanel.padding(.horizontal, 24).padding(.bottom, 20)
             footer
         }
         .foregroundStyle(Theme.primary)
         .background(Theme.background)
         .accessibilityIdentifier("repository-inboxes-overview")
         .focusedSceneValue(\.inboxRefresh, { Task { await refresh(force: true) } })
-        .onChange(of: inboxes.showAll) { _, _ in inboxes.clearRecentCompletions() }
+        .onChange(of: inboxes.taskFilter) { _, _ in inboxes.clearRecentCompletions() }
         .task(id: repositories.map(\.id)) {
             await refresh()
             while !Task.isCancelled {
@@ -67,65 +60,127 @@ struct RepositoryInboxesView: View {
             .padding(.horizontal, 10).frame(width: 220, height: 30)
             .background(Theme.field, in: RoundedRectangle(cornerRadius: 7))
             .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border))
-            Picker("Show tasks", selection: $inboxes.showAll) {
-                Text("Open").tag(false)
-                Text("All").tag(true)
+            Picker("Show tasks", selection: $inboxes.taskFilter) {
+                ForEach(RepositoryInboxStore.TaskFilter.allCases, id: \.self) { filter in
+                    Text(filter.rawValue).tag(filter)
+                }
             }
             .labelsHidden()
-            .pickerStyle(.segmented).frame(width: 130).accessibilityIdentifier("inbox-task-filter")
+            .pickerStyle(.segmented).frame(width: 200).accessibilityIdentifier("inbox-task-filter")
         }
     }
 
-    private var taskList: some View {
+    private var taskPanel: some View {
+        let visible = scoped.filter { !inboxes.visibleTasks(in: $0).isEmpty }
+        return VStack(spacing: 0) {
+            if repositoryID != nil, let entry = scoped.first, entry.editable {
+                todoComposer(entry)
+                Rectangle().fill(Theme.border).frame(height: 1)
+            }
+            if inboxes.isRefreshing && inboxes.entries.isEmpty {
+                ProgressView("Reading inboxes…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if visible.isEmpty {
+                GeometryReader { viewport in
+                    ScrollView {
+                        emptyList
+                            .padding(32)
+                            .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+                    }
+                }
+            } else {
+                taskList(visible)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border).allowsHitTesting(false))
+    }
+
+    private func todoComposer(_ entry: RepositoryInboxStore.Entry) -> some View {
+        let draft = Binding(get: { inboxes.todoDrafts[entry.id, default: ""] }, set: { inboxes.todoDrafts[entry.id] = $0 })
+        func submit() {
+            let title = draft.wrappedValue
+            guard !inboxes.isSaving, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            Task {
+                guard await inboxes.addTodo(title, entry: entry) else { return }
+                inboxes.todoDrafts.removeValue(forKey: entry.id)
+                if inboxes.repositoryID == entry.id, inboxes.taskFilter != .starred, inboxes.search.isEmpty {
+                    taskScroll.scrollTo(edge: .top)
+                }
+            }
+        }
+        return HStack(spacing: 10) {
+            TextField("New todo…", text: draft)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 10).frame(height: 30)
+                .background(Theme.field, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border).allowsHitTesting(false))
+                .onSubmit(submit)
+                .accessibilityLabel("New todo for \(entry.name)")
+                .accessibilityIdentifier("inbox-new-todo")
+            Button("Add", systemImage: "plus", action: submit)
+                .buttonStyle(.bordered)
+                .disabled(draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier("inbox-add-todo")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .disabled(inboxes.isSaving)
+    }
+
+    private func taskList(_ visible: [RepositoryInboxStore.Entry]) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                if inboxes.isRefreshing && inboxes.entries.isEmpty {
-                    ProgressView("Reading inboxes…").padding(20)
-                } else {
-                    let visible = scoped.filter { !tasks($0).isEmpty }
-                    if visible.isEmpty { emptyList.padding(24) }
-                    ForEach(visible) { entry in
-                        VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Text(entry.name).font(.system(size: 13, weight: .semibold))
-                                Spacer(minLength: 8)
-                                Button { openSource(entry) } label: { Label("INBOX.md", systemImage: "arrow.up.right.square") }
-                                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Theme.blue)
-                                    .disabled(isDemo).help("Open the source inbox")
-                            }
-                            .padding(.horizontal, 14)
-                            if !entry.editable {
-                                Label("Read only", systemImage: "lock").font(.system(size: 10)).foregroundStyle(Theme.amber)
-                                    .help(RepositoryInboxError.readOnly.localizedDescription).padding(.horizontal, 14)
-                            }
-                            VStack(spacing: 0) {
-                                ForEach(tasks(entry)) { task in taskRow(task, entry) }
-                            }
+                ForEach(visible) { entry in
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text(entry.name).font(.system(size: 13, weight: .semibold))
+                            Spacer(minLength: 8)
+                            Button { openSource(entry) } label: { Label("INBOX.md", systemImage: "arrow.up.right.square") }
+                                .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Theme.blue)
+                                .disabled(isDemo).help("Open the source inbox")
                         }
-                        .padding(.top, 18).padding(.bottom, 20)
-                        if entry.id != visible.last?.id {
-                            Divider().overlay(Theme.border).padding(.horizontal, 14)
+                        .padding(.horizontal, 14)
+                        if !entry.editable {
+                            Label("Read only", systemImage: "lock").font(.system(size: 10)).foregroundStyle(Theme.amber)
+                                .help(RepositoryInboxError.readOnly.localizedDescription).padding(.horizontal, 14)
                         }
+                        VStack(spacing: 0) {
+                            ForEach(inboxes.visibleTasks(in: entry)) { task in taskRow(task, entry) }
+                        }
+                    }
+                    .padding(.top, 18).padding(.bottom, 20)
+                    if entry.id != visible.last?.id {
+                        Divider().overlay(Theme.border).padding(.horizontal, 14)
                     }
                 }
             }
             .padding(8)
         }
-        .background(Theme.panel, in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Theme.border))
+        .scrollPosition($taskScroll)
     }
 
     private var emptyList: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Image(systemName: inboxes.search.isEmpty ? "tray" : "magnifyingglass").font(.system(size: 23)).foregroundStyle(Theme.secondary)
-            Text(inboxes.search.isEmpty ? (inboxes.showAll ? "No inbox tasks" : "No open tasks") : "No matching tasks")
-                .font(.system(size: 16, weight: .semibold))
-            Text(inboxes.search.isEmpty ? "Tasks appear from the Todos section of each repository’s INBOX.md." : "Try a different search or show all tasks.")
-                .foregroundStyle(Theme.secondary)
+        let state: (icon: String, title: String, detail: String)
+        if repositoryID != nil, scoped.first?.missing == true {
+            state = ("tray", "No inbox yet", "Add a todo to create INBOX.md. RepoMan adds a Git ignore rule if needed.")
+        } else if !inboxes.search.isEmpty {
+            state = ("magnifyingglass", "No matching tasks", "Try a different search or choose another filter.")
+        } else if inboxes.taskFilter == .starred {
+            state = ("star", "No starred todos", "Switch to Open or All and click the star beside a todo.")
+        } else {
+            state = ("tray", inboxes.taskFilter == .open ? "No open tasks" : "No inbox tasks",
+                     "Tasks appear from the Todos section of each repository’s INBOX.md.")
+        }
+        return VStack(spacing: 10) {
+            Image(systemName: state.icon).font(.system(size: 23)).foregroundStyle(Theme.secondary)
+            Text(state.title).font(.system(size: 16, weight: .semibold))
+            Text(state.detail).foregroundStyle(Theme.secondary)
             ForEach(scoped.filter { $0.error != nil }) { entry in
                 Text("\(entry.name): \(entry.error ?? "")").foregroundStyle(Theme.amber)
             }
         }
+        .multilineTextAlignment(.center)
     }
 
     private func taskRow(_ task: RepositoryInboxTask, _ entry: RepositoryInboxStore.Entry) -> some View {
@@ -133,17 +188,39 @@ struct RepositoryInboxesView: View {
         let summary = Self.taskSummary(task.title)
         let hasContext = summary != task.title || !task.notes.isEmpty
         let expanded = inboxes.expandedTaskIDs.contains(taskKey)
+        let starred = inboxes.isStarred(task, entry: entry)
+        let starWidth: CGFloat = 22
+        let checkboxWidth: CGFloat = 16
+        let controlSpacing: CGFloat = 5
+        let spacing: CGFloat = 9
+        let labelTopInset: CGFloat = 2
         return VStack(alignment: .leading, spacing: 12) {
-          HStack(alignment: .top, spacing: 9) {
-            Button {
-                Task { await inboxes.setComplete(!task.isComplete, task: task, entry: entry) }
-            } label: {
-                Image(systemName: task.isComplete ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 15)).foregroundStyle(task.isComplete ? Theme.green : Theme.secondary)
+          HStack(alignment: .top, spacing: spacing) {
+            HStack(spacing: controlSpacing) {
+                Button {
+                    inboxes.toggleStar(task, entry: entry)
+                } label: {
+                    Image(systemName: starred ? "star.fill" : "star")
+                        .font(.system(size: 13.5)).foregroundStyle(starred ? Theme.amber : Theme.secondary)
+                        .offset(y: -0.5) // Align the star's visual center with the checkbox.
+                        .frame(width: starWidth, height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(inboxes.isSaving)
+                .help(starred ? "Unstar this todo" : "Star this todo")
+                .accessibilityLabel(starred ? "Unstar \(summary)" : "Star \(summary)")
+                .accessibilityAddTraits(starred ? .isSelected : [])
+                .accessibilityIdentifier("inbox-star-\(entry.name)-\(task.lineNumber)")
+                Button {
+                    Task { await inboxes.setComplete(!task.isComplete, task: task, entry: entry) }
+                } label: {
+                    Image(systemName: task.isComplete ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 15)).foregroundStyle(task.isComplete ? Theme.green : Theme.secondary)
+                        .frame(width: checkboxWidth, height: 20).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(inboxes.isSaving || !entry.editable)
+                .accessibilityLabel(task.isComplete ? "Reopen \(summary)" : "Complete \(summary)")
+                .accessibilityIdentifier("inbox-toggle-\(entry.name)-\(task.lineNumber)")
             }
-            .buttonStyle(.plain).disabled(inboxes.isSaving || !entry.editable)
-            .accessibilityLabel(task.isComplete ? "Reopen \(summary)" : "Complete \(summary)")
-            .accessibilityIdentifier("inbox-toggle-\(entry.name)-\(task.lineNumber)")
             if hasContext {
                 Button {
                     if expanded { inboxes.expandedTaskIDs.remove(taskKey) }
@@ -157,6 +234,7 @@ struct RepositoryInboxesView: View {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 10)).foregroundStyle(Theme.secondary).padding(.top, 3)
                     }
+                    .padding(.top, labelTopInset)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -167,6 +245,7 @@ struct RepositoryInboxesView: View {
                 Text(inline(summary)).strikethrough(task.isComplete)
                     .foregroundStyle(task.isComplete ? Theme.secondary : Theme.primary)
                     .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, labelTopInset)
                     .textSelection(.enabled)
             }
             if entry.editable, (entry.document?.tasks.count ?? 0) > 1 {
@@ -196,7 +275,7 @@ struct RepositoryInboxesView: View {
             }
             .font(.system(size: 12)).foregroundStyle(Theme.secondary)
             .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 24)
+            .padding(.leading, starWidth + controlSpacing + checkboxWidth + spacing)
           }
         }
         .padding(.horizontal, 10).padding(.vertical, 9)
@@ -213,7 +292,7 @@ struct RepositoryInboxesView: View {
     }
 
     private func moveAdjacent(_ task: RepositoryInboxTask, _ entry: RepositoryInboxStore.Entry, down: Bool) {
-        let visible = tasks(entry)
+        let visible = inboxes.visibleTasks(in: entry)
         guard let index = visible.firstIndex(of: task), visible.indices.contains(index + (down ? 1 : -1)) else { return }
         let neighbor = visible[index + (down ? 1 : -1)]
         Task { await inboxes.move(task, relativeTo: neighbor, after: down, entry: entry) }

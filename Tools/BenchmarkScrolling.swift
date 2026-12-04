@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Compiled in the same source file as RepositoryStore by benchmark-scrolling.sh,
@@ -35,7 +36,38 @@ extension RepositoryStore {
     }
 
     func finishScrollingFixtureProgress() {
-        for token in Set(repositoryLoads.values.flatMap { $0 }) { endLoading(token: token) }
+        for repository in repositories.prefix(4) {
+            for token in repositoryLoads[repository.id] ?? [] { endLoading(repository.url, token: token) }
+        }
+    }
+
+    func verifyOverviewPublication() -> Bool {
+        var updates = 0
+        let observation = $listState.dropFirst().sink { _ in updates += 1 }
+        defer { observation.cancel() }
+
+        for repository in repositories.prefix(10) {
+            queueOverview(ScanResult(url: repository.url, snapshot: repository, fetchError: nil, didFetch: false))
+        }
+        publishPendingOverview()
+        guard updates == 0 else { return false }
+
+        let newRepositories = ["zz-latest", "aa-first"].map { name in
+            RepositorySnapshot(url: URL(fileURLWithPath: "/repoman-scrolling-fixture/\(name)"), name: name,
+                               branch: "main", upstream: nil, remoteURL: nil, ahead: nil, behind: nil,
+                               changes: [], staleBranches: [], worktrees: [], commits: [])
+        }
+        for repository in newRepositories {
+            queueOverview(ScanResult(url: repository.url, snapshot: repository, fetchError: nil, didFetch: false))
+        }
+        guard updates == 0 else { return false }
+        publishPendingOverview()
+        guard updates == 1, repositories.first == newRepositories.last, repositories.last == newRepositories.first else { return false }
+
+        queueOverview(ScanResult(url: newRepositories[0].url, snapshot: nil, fetchError: "Superseded", didFetch: false))
+        discardPendingUpdates()
+        publishPendingOverview()
+        return updates == 1 && errorMessage == nil
     }
 }
 
@@ -95,7 +127,6 @@ struct BenchmarkScrolling {
         let p95 = timings[Int(Double(timings.count - 1) * 0.95)]
         print(String(format: "scroll median=%.2fms p95=%.2fms max=%.2fms budget=%.2fms",
                      timings[timings.count / 2], p95, timings.last!, frameBudget))
-        guard p95 < frameBudget else { fail("Scrolling exceeds the display's frame budget") }
 
         // Drag the actual custom indicator twice, with a native scroll in between.
         window.makeKeyAndOrderFront(nil)
@@ -150,8 +181,41 @@ struct BenchmarkScrolling {
         guard store.repositoryCheckProgress.isEmpty, store.loadingRepositoryIDs.isEmpty
             else { fail("Pending progress restored a finished inspection") }
         print("PASS: latest inspection progress and completed-load cleanup")
-        guard progressP95 < frameBudget else { fail("Scrolling during scans exceeds the display's frame budget") }
-        print("PASS: native scrolling within frame budget")
+        if let table = document as? NSTableView {
+            clip.scroll(to: .zero)
+            scrollView.reflectScrolledClipView(clip)
+            settle(for: 0.06)
+            guard let cell = table.view(atColumn: 0, row: 3, makeIfNecessary: false),
+                  let star = cell.subviews.compactMap({ $0 as? NSButton }).first else { fail("Native star button missing") }
+            let repository = store.repositories[3]
+            let selection = store.selectedPath
+            let location = star.convert(NSPoint(x: star.bounds.midX, y: star.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+                app.postEvent(event, atStart: false)
+            }
+            while let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.01),
+                                           inMode: .default, dequeue: true) { app.sendEvent(event) }
+            settle(for: 0.06)
+            guard store.starredRepositoryIDs == [repository.id], store.selectedPath == selection,
+                  let first = table.view(atColumn: 0, row: 0, makeIfNecessary: false),
+                  first.subviews.compactMap({ $0 as? NSButton }).first?.accessibilityLabel() == "Unstar \(repository.name)"
+                else { fail("Starring did not promote the repository or preserve selection") }
+            first.subviews.compactMap { $0 as? NSButton }.first?.performClick(nil)
+            guard store.starredRepositoryIDs.isEmpty else { fail("The promoted repository did not unstar") }
+            print("PASS: native star click, promotion, unstar, and unchanged selection")
+        }
+        guard store.verifyOverviewPublication() else { fail("Overview snapshots published redundantly or lost the batch order") }
+        print("PASS: unchanged overview batches, one publication for changed snapshots, and superseded batch cleanup")
+        if p95 < frameBudget && progressP95 < frameBudget {
+            print("PASS: native scrolling within frame budget")
+        } else if ProcessInfo.processInfo.arguments.contains("--report-only") {
+            print("OVER BUDGET: native scrolling exceeds the display's frame budget")
+        } else {
+            fail("Native scrolling exceeds the display's frame budget")
+        }
     }
 
     @MainActor

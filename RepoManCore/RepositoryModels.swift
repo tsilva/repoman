@@ -10,7 +10,10 @@ public struct RepositorySnapshot: Identifiable, Sendable, Equatable {
     public let ahead: Int?
     public let behind: Int?
     public let changes: [WorkingTreeChange]
-    public let staleBranches: [String]
+    public internal(set) var staleBranches: [String]
+    var staleBranchCandidates: [String: Date]?
+    var staleBranchAgeDays = RepositoryCheckPolicy.defaultStaleBranchAgeDays
+    var staleBranchAgeIsProvisional = false
     public let worktrees: [String]
     public let commits: [RepositoryCommit]
     /// Committer date of HEAD, also available when commit details are not loaded.
@@ -24,6 +27,13 @@ public struct RepositorySnapshot: Identifiable, Sendable, Equatable {
     public var fetchError: String?
 
     public var changedFileCount: Int { changes.count }
+
+    mutating func applyStaleBranchAge(_ days: Int) {
+        staleBranchAgeDays = days
+        guard let candidates = staleBranchCandidates else { return }
+        let cutoff = checkedAt.addingTimeInterval(-Double(days) * 86_400)
+        staleBranches = candidates.filter { $0.value < cutoff }.keys.sorted()
+    }
     public var hasFreshRemoteComparison: Bool {
         guard let fetchedAt, fetchError == nil else { return false }
         return (0..<300).contains(Date().timeIntervalSince(fetchedAt))

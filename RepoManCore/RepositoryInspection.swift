@@ -3,7 +3,7 @@ import Foundation
 /// Additional detectors read through this context instead of adding fields to RepositorySnapshot.
 /// One context per inspection shares bounded file reads across detectors.
 public struct RepositoryInspectionContext: Sendable {
-    public let snapshot: RepositorySnapshot
+    public internal(set) var snapshot: RepositorySnapshot
     let allowCachedRemoteMetadata: Bool
     let allowCachedWebsiteChecks: Bool
     private let files = InspectionFileCache()
@@ -11,8 +11,10 @@ public struct RepositoryInspectionContext: Sendable {
     private let parsing = InspectionParsingCache()
     private let ciStatus = InspectionRemoteValue<[CIBranchStatus]>()
     let githubAbout = InspectionRemoteValue<GitHubRepositoryAbout>()
+    let productionDelivery = InspectionRemoteValue<ProductionDeliveryInspection>()
     let websites = WebsiteInspectionSession()
     let searchConsole: SearchConsoleSitemapInventory
+    var ownerPolicy: OwnerCheckPolicy?
     private let freshness = InspectionFreshness()
     public init(snapshot: RepositorySnapshot, allowCachedRemoteMetadata: Bool = false, allowCachedWebsiteChecks: Bool = false,
                 searchConsole: SearchConsoleSitemapInventory = SearchConsoleSitemapInventory()) {
@@ -67,10 +69,13 @@ public struct RepositoryInspectionContext: Sendable {
     func markCached(_ checkID: String) { freshness.insert(checkID) }
     var cachedChecks: Set<String> { freshness.values }
     var appliedExceptions: [String: [String: String]] { freshness.appliedExceptions }
+    func recordException(checkID: String, subject: String, reason: String) {
+        freshness.except(checkID: checkID, subject: subject, reason: reason)
+    }
     func applyingExceptions(_ findings: [RepositoryFinding], policy: RepositoryCheckPolicy) -> [RepositoryFinding] {
         findings.filter { finding in
             guard let reason = policy.exceptions[finding.checkID]?[finding.subject] else { return true }
-            freshness.except(finding, reason: reason)
+            freshness.except(checkID: finding.checkID, subject: finding.subject, reason: reason)
             return false
         }
     }
@@ -90,7 +95,7 @@ public struct RepositoryInspectionContext: Sendable {
     func readSkillFile(_ relativePath: String, maximumBytes: Int) throws -> Data {
         try readRegularFile(relativePath, maximumBytes: maximumBytes, allowEmpty: true)
     }
-    private func readRegularFile(_ relativePath: String, maximumBytes: Int, allowEmpty: Bool) throws -> Data {
+    func readRegularFile(_ relativePath: String, maximumBytes: Int, allowEmpty: Bool) throws -> Data {
         try atPath(relativePath) {
             let root = snapshot.url.standardizedFileURL.resolvingSymlinksInPath()
             let url = try checkedURL(relativePath)
@@ -130,7 +135,7 @@ public struct RepositoryInspectionContext: Sendable {
             let name = (relativePath as NSString).lastPathComponent.lowercased()
             let knownText = ["swift", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "toml", "yaml", "yml", "txt", "md", "markdown", "rst", "adoc", "ipynb", "pem", "key", "sh", "rb", "rs", "go", "c", "h", "cpp", "html", "css", "xml", "ini", "cfg"]
             if result == nil, knownText.contains((name as NSString).pathExtension) || name.hasPrefix(".env") || name == "dockerfile" {
-                throw InspectionError.blocked("Tracked text is not supported UTF-8: " + relativePath)
+                throw InspectionError.blocked("Tracked text has an unsupported encoding or contains binary data.")
             }
             return result
         }
@@ -147,10 +152,19 @@ public struct RepositoryInspectionContext: Sendable {
         try git.read(arguments, at: snapshot.url, successfulExitCodes: successfulExitCodes)
     }
     func trackedPaths(matching patterns: [String] = []) throws -> [String] {
-        let data = try gitRead(["ls-files", "-z"] + (patterns.isEmpty ? [] : ["--"] + patterns))
+        try listedPaths([], matching: patterns)
+    }
+    func trackedPathsIgnoredByGitignore() throws -> [String] {
+        try listedPaths(["--cached", "--ignored", "--exclude-per-directory=.gitignore"])
+    }
+    func unignoredUntrackedPaths(matching patterns: [String]) throws -> [String] {
+        try listedPaths(["--others", "--exclude-per-directory=.gitignore"], matching: patterns)
+    }
+    private func listedPaths(_ options: [String], matching patterns: [String] = []) throws -> [String] {
+        let data = try gitRead(["ls-files", "-z"] + options + (patterns.isEmpty ? [] : ["--"] + patterns))
         guard let text = String(data: data, encoding: .utf8) else { throw InspectionError.blocked("Git paths are not UTF-8.") }
         let paths = text.split(separator: "\0").map(String.init)
-        guard paths.count <= 20_000 else { throw InspectionError.blocked("Too many tracked files to inspect.") }
+        guard paths.count <= 20_000 else { throw InspectionError.blocked("Too many Git paths to inspect.") }
         return paths
     }
     func isTracked(_ relativePath: String) throws -> Bool {
@@ -242,9 +256,9 @@ private final class InspectionFreshness: @unchecked Sendable {
     private let lock = NSLock()
     private var checks: Set<String> = []
     private var exceptions: [String: [String: String]] = [:]
-    func except(_ finding: RepositoryFinding, reason: String) {
+    func except(checkID: String, subject: String, reason: String) {
         lock.lock(); defer { lock.unlock() }
-        exceptions[finding.checkID, default: [:]][finding.subject] = reason
+        exceptions[checkID, default: [:]][subject] = reason
     }
     var appliedExceptions: [String: [String: String]] { lock.lock(); defer { lock.unlock() }; return exceptions }
     func insert(_ id: String) { lock.lock(); defer { lock.unlock() }; checks.insert(id) }
@@ -285,8 +299,9 @@ private final class InspectionGitRead: @unchecked Sendable {
     }
 }
 private final class InspectionFileCache: @unchecked Sendable {
+    private static let trackedTextLimit = 8_388_608
     private let lock = NSLock()
-    private var values: [URL: (text: String, bytes: Int)] = [:]
+    private var values: [URL: (text: String, bytes: Int, utf8: Bool)] = [:]
     private var totalBytes = 0
     private var sampledBytes = 0
     private var binaryFiles: Set<URL> = []
@@ -294,30 +309,40 @@ private final class InspectionFileCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         if binaryFiles.contains(file) { return nil }
         if let cached = values[file] {
-            guard cached.bytes <= 1_048_576 else { throw InspectionError.blocked("Tracked text exceeds 1 MiB.") }
-            return cached.text
+            guard cached.bytes <= Self.trackedTextLimit else { throw InspectionError.blocked("Tracked text exceeds 8 MiB.") }
+            return cached.text.utf8.contains(0) ? nil : cached.text
         }
+        let allowsLegacyText = file.pathExtension.lowercased() == "txt"
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         var data = try handle.read(upToCount: 8_192) ?? Data()
         sampledBytes += data.count
         guard sampledBytes <= 33_554_432 else { throw InspectionError.blocked("Binary/text sampling exceeds the 32 MiB repository limit.") }
-        if data.contains(0) || (data.count < 8_192 && String(data: data, encoding: .utf8) == nil) {
+        if data.contains(0) || (!allowsLegacyText && data.count < 8_192 && String(data: data, encoding: .utf8) == nil) {
             binaryFiles.insert(file); return nil
         }
-        guard size <= 1_048_576 else { throw InspectionError.blocked("Tracked text exceeds 1 MiB.") }
-        data.append(try handle.read(upToCount: 1_048_577 - data.count) ?? Data())
-        guard data.count <= 1_048_576 else { throw InspectionError.blocked("Tracked text exceeds 1 MiB.") }
-        guard !data.contains(0), let text = String(data: data, encoding: .utf8) else { binaryFiles.insert(file); return nil }
+        guard size <= Self.trackedTextLimit else { throw InspectionError.blocked("Tracked text exceeds 8 MiB.") }
+        data.append(try handle.read(upToCount: Self.trackedTextLimit + 1 - data.count) ?? Data())
+        guard data.count <= Self.trackedTextLimit else { throw InspectionError.blocked("Tracked text exceeds 8 MiB.") }
+        let utf8 = String(data: data, encoding: .utf8)
+        // Legacy notices can use different single-byte code pages. Keep ASCII
+        // intact for the text detectors and reject binary control bytes.
+        let legacy = utf8 == nil && allowsLegacyText && data.allSatisfy {
+            ($0 >= 32 && $0 != 127) || (9...13).contains($0)
+        }
+        guard !data.contains(0), let text = utf8 ?? (legacy ? String(data: data, encoding: .isoLatin1) : nil) else {
+            binaryFiles.insert(file); return nil
+        }
         guard totalBytes + data.count <= 33_554_432 else { throw InspectionError.blocked("Repository text inspection exceeds the 32 MiB shared limit.") }
         totalBytes += data.count
-        values[file] = (text, data.count)
+        values[file] = (text, data.count, utf8 != nil)
         return text
     }
     func read(_ file: URL, maximumBytes: Int = 1_048_576) throws -> String {
         lock.lock(); defer { lock.unlock() }
         if let cached = values[file] {
             guard cached.bytes <= maximumBytes else { throw InspectionError.blocked("Cached file exceeds this detector's file limit.") }
+            guard cached.utf8 else { throw InspectionError.blocked("Inspection requires UTF-8 within the \(maximumBytes)-byte file limit.") }
             return cached.text
         }
         let handle = try FileHandle(forReadingFrom: file)
@@ -328,7 +353,7 @@ private final class InspectionFileCache: @unchecked Sendable {
         }
         guard totalBytes + data.count <= 33_554_432 else { throw InspectionError.blocked("Repository text inspection exceeds the 32 MiB shared limit.") }
         totalBytes += data.count
-        values[file] = (text, data.count)
+        values[file] = (text, data.count, true)
         return text
     }
 }
@@ -354,6 +379,7 @@ public struct RepositoryInspectionReport: Sendable {
     public var completedAt: [String: Date] = [:]
     public var runningCheckIDs: Set<String> = []
     public var appliedExceptions: [String: [String: String]] = [:]
+    var ownerPolicyCoverage: RepositoryCheckReport.Coverage?
     /// Missing results are queued unless the scheduler has actually started the check.
     public func status(for checkID: String) -> RepositoryCheckStatus? {
         guard checkOrder.contains(checkID) else { return nil }
@@ -378,7 +404,8 @@ public struct RepositoryInspectionReport: Sendable {
             else { updated[check.id] = RepositoryCheck.result(check.detect(snapshot), for: check.id, snapshot: snapshot) }
         }
         return Self(snapshot: snapshot, results: updated, checkOrder: checkOrder, cachedChecks: cachedChecks,
-                    completedAt: completedAt, runningCheckIDs: runningCheckIDs, appliedExceptions: appliedExceptions)
+                    completedAt: completedAt, runningCheckIDs: runningCheckIDs, appliedExceptions: appliedExceptions,
+                    ownerPolicyCoverage: ownerPolicyCoverage)
     }
     /// Prerequisites explain verification failures once without counting them as maintenance checks.
     public var coverage: [RepositoryCheckReport.Coverage] {
@@ -394,13 +421,17 @@ public struct RepositoryInspectionReport: Sendable {
         let compareStatus = sync.isEmpty || snapshot.upstream == nil ? "not_applicable" : snapshot.ahead != nil && snapshot.behind != nil ? "passed" : "incomplete"
         let comparison = RepositoryCheckReport.Coverage(id: "comparison", status: compareStatus,
             reason: compareStatus == "not_applicable" ? "No selected upstream comparison applies." : compareStatus == "passed" ? "Local upstream counts are available; freshness is reported separately." : "Upstream refs could not be compared.", affectedCheckIDs: compareStatus == "incomplete" ? sync : [])
-        let fileChecks = checkOrder.filter { id in
-            if ["files.readme", "files.gitignore", "files.license", "inspection.files"].contains(id) { return true }
-            return unavailableChecks[id]?.localizedCaseInsensitiveContains("repository root files") == true || unavailableChecks[id]?.localizedCaseInsensitiveContains("repository files") == true
-        }
+        let rootFileIDs = [RepositoryIssueCatalog.requiredRootFilesCheckID, "inspection.files"]
+            + RepositoryIssueCatalog.rootFileCompatibilityChecks.map(\.id)
+        let unavailable = snapshot.rootFiles == nil ? unavailableChecks : [:]
+        let fileChecks = snapshot.rootFiles == nil ? checkOrder.filter { id in
+            if rootFileIDs.contains(id) { return true }
+            guard let reason = unavailable[id] else { return false }
+            return reason.localizedCaseInsensitiveContains("repository root files") || reason.localizedCaseInsensitiveContains("repository files")
+        } : []
         let files = RepositoryCheckReport.Coverage(id: "files", status: snapshot.rootFiles != nil ? "passed" : fileChecks.isEmpty ? "not_applicable" : "incomplete",
             reason: snapshot.rootFiles != nil ? "Repository root listing is available." : "Repository root listing could not be inspected.", affectedCheckIDs: snapshot.rootFiles == nil ? fileChecks : [])
-        return [remote, comparison, files]
+        return [remote, comparison, files] + [ownerPolicyCoverage].compactMap { $0 }
     }
     public func findings(disabledChecks: Set<String> = []) -> [RepositoryFinding] {
         checkOrder.filter { !disabledChecks.contains($0) }.flatMap { key -> [RepositoryFinding] in
@@ -412,19 +443,30 @@ public struct RepositoryInspectionReport: Sendable {
 public extension RepositoryIssueCatalog {
     /// Keep at most four inspections active, replacing each completed check immediately.
     func inspect(
-        _ snapshot: RepositorySnapshot,
+        _ initialSnapshot: RepositorySnapshot,
         allowCachedRemoteMetadata: Bool = false,
         cache: RepositoryInspectionCache? = nil,
         forceRefresh: Bool = false,
         excludingChecks: Set<String> = [],
+        remoteOwnerPolicy: Bool = false,
         searchConsole: SearchConsoleSitemapInventory = SearchConsoleSitemapInventory(),
         now: @escaping @Sendable () -> Date = { Date() },
         onProgress: (@Sendable (RepositoryInspectionReport) async -> Void)? = nil
     ) async -> RepositoryInspectionReport {
         let activeChecks = checks.filter { !excludingChecks.contains($0.id) }
-        let context = RepositoryInspectionContext(snapshot: snapshot, allowCachedRemoteMetadata: allowCachedRemoteMetadata && !forceRefresh,
+        var setup = RepositoryInspectionContext(snapshot: initialSnapshot, allowCachedRemoteMetadata: allowCachedRemoteMetadata && !forceRefresh,
             allowCachedWebsiteChecks: cache != nil && !forceRefresh, searchConsole: searchConsole)
-        let reusable = forceRefresh ? [:] : await cache?.reusableResults(for: snapshot, checks: activeChecks, now: now()) ?? [:]
+        let policyChecks = activeChecks.map(\.id).filter { RepositoryCheckPolicy.inheritedSettings[$0] != nil }
+        if !policyChecks.isEmpty { setup.ownerPolicy = OwnerCheckPolicy.resolve(initialSnapshot, remote: remoteOwnerPolicy) }
+        if policyChecks.contains("git.staleBranches"), let policy = try? RepositoryCheckPolicy.load(setup) {
+            setup.snapshot.applyStaleBranchAge(policy.staleBranchAgeDays)
+        }
+        let context = setup
+        let snapshot = context.snapshot
+        let policyCoverage = context.ownerPolicy?.coverage(for: policyChecks, local: (try? RepoManManifest.object(context)) ?? [:])
+        let unresolved = Set(policyCoverage?.affectedCheckIDs ?? [])
+        let cacheable = context.ownerPolicy == nil ? activeChecks : activeChecks.filter { !policyChecks.contains($0.id) }
+        let reusable = forceRefresh ? [:] : await cache?.reusableResults(for: snapshot, checks: cacheable, now: now()) ?? [:]
         var results = reusable.mapValues(\.result)
         var completedAt = reusable.mapValues(\.completedAt)
         let reusedChecks = Set(reusable.keys)
@@ -442,9 +484,22 @@ public extension RepositoryIssueCatalog {
                               Set(findings.map(\.id)).count == findings.count else {
                             return (check.id, .unavailable("Detector returned invalid or duplicate finding identities."))
                         }
+                        if unresolved.contains(check.id), let reason = policyCoverage?.reason {
+                            switch result {
+                            case .unavailable: return (check.id, result)
+                            case .partial(let findings, let checkReason): return (check.id, .partial(findings, checkReason + "\n" + reason))
+                            default: return (check.id, .partial(result.detectedFindings, reason))
+                            }
+                        }
                         return (check.id, result)
-                    } catch InspectionError.notApplicable(let reason) { return (check.id, .notApplicable(reason)) }
-                    catch InspectionError.skipped(let reason) { return (check.id, .skipped(reason)) }
+                    } catch InspectionError.notApplicable(let reason) {
+                        if unresolved.contains(check.id), let gap = policyCoverage?.reason { return (check.id, .unavailable(gap)) }
+                        return (check.id, .notApplicable(reason))
+                    }
+                    catch InspectionError.skipped(let reason) {
+                        if unresolved.contains(check.id), let gap = policyCoverage?.reason { return (check.id, .unavailable(gap)) }
+                        return (check.id, .skipped(reason))
+                    }
                     catch { return (check.id, .unavailable(error.localizedDescription)) }
                 }
             }
@@ -462,7 +517,7 @@ public extension RepositoryIssueCatalog {
         }
         let report = RepositoryInspectionReport(snapshot: snapshot, results: results, checkOrder: order,
             cachedChecks: reusedChecks.union(context.cachedChecks), completedAt: completedAt,
-            appliedExceptions: context.appliedExceptions)
+            appliedExceptions: context.appliedExceptions, ownerPolicyCoverage: policyCoverage)
         await cache?.store(report)
         return report
     }

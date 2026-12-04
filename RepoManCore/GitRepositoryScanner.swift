@@ -58,7 +58,8 @@ public enum GitRepositoryScanner {
     public static func scan(
         _ url: URL,
         now: Date = Date(),
-        includeDetails: Bool = true
+        includeDetails: Bool = true,
+        loadLocalStaleBranchPolicy: Bool = true
     ) throws -> RepositorySnapshot {
         var inspectionErrors: [String: String] = [:]
         func inspect(_ key: String, _ arguments: [String]) -> String {
@@ -120,16 +121,15 @@ public enum GitRepositoryScanner {
                 return values.count == 2 ? (values[0], values[1]) : nil
             }
         }
-        let staleCutoff = now.addingTimeInterval(-90 * 24 * 60 * 60).timeIntervalSince1970
-        let staleBranches = branches.compactMap { parts -> String? in
+        let staleCandidates = branches.compactMap { parts -> (String, Date)? in
             guard parts.count == 3,
                   let timestamp = TimeInterval(parts[2]),
-                  timestamp < staleCutoff else { return nil }
+                  timestamp.isFinite else { return nil }
             let name = String(parts[1])
             guard name != branch, name != "main", name != "master", !occupiedBranches.contains(name) else {
                 return nil
             }
-            return name
+            return (name, Date(timeIntervalSince1970: timestamp))
         }
 
         // Summary scans need HEAD's date for sorting, without loading the full history.
@@ -146,7 +146,7 @@ public enum GitRepositoryScanner {
             return try? GitRunner.text(["config", "--get", "remote.\(first).url"], at: url)
         }()
 
-        return RepositorySnapshot(
+        var snapshot = RepositorySnapshot(
             url: url,
             name: url.lastPathComponent,
             branch: branch,
@@ -155,7 +155,7 @@ public enum GitRepositoryScanner {
             ahead: divergence?.0,
             behind: divergence?.1,
             changes: changes,
-            staleBranches: staleBranches.sorted(),
+            staleBranches: [],
             worktrees: linkedWorktrees.sorted(),
             commits: includeDetails ? history.commits : [],
             detailsLoaded: includeDetails,
@@ -164,6 +164,18 @@ public enum GitRepositoryScanner {
             inspectionErrors: inspectionErrors,
             lastCommitAt: history.lastCommitAt
         )
+        snapshot.staleBranchCandidates = Dictionary(staleCandidates, uniquingKeysWith: max)
+        var days = RepositoryCheckPolicy.defaultStaleBranchAgeDays
+        if loadLocalStaleBranchPolicy && !staleCandidates.isEmpty {
+            var context = RepositoryInspectionContext(snapshot: snapshot)
+            context.ownerPolicy = OwnerCheckPolicy.resolve(snapshot, remote: false)
+            days = (try? RepositoryCheckPolicy.load(context).staleBranchAgeDays) ?? days
+            if case .skipped? = context.ownerPolicy {
+                snapshot.staleBranchAgeIsProvisional = (try? RepoManManifest.object(context))?["staleBranchAgeDays"] == nil
+            }
+        }
+        snapshot.applyStaleBranchAge(days)
+        return snapshot
     }
 
     private static func rootFiles(at url: URL) throws -> [String] {

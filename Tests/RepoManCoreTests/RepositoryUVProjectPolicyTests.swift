@@ -45,7 +45,7 @@ final class RepositoryUVProjectPolicyTests: XCTestCase {
         try write("uv.toml", "exclude-newer='1 day'\n")
         let report = try await inspect()
         XCTAssertEqual(report.status(for: "dependencies.safeguards"), .findings)
-        XCTAssertTrue(report.findings().first?.evidence.contains("seven days") == true)
+        XCTAssertTrue(report.findings().first?.evidence.contains("48 hours") == true)
         XCTAssertFalse(report.findings().first?.evidence.contains("do not exclude") == true)
     }
     func testWorkspaceMembersUseRootMetadataAndIgnoreMemberSettings() async throws {

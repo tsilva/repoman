@@ -203,7 +203,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
     }
     func testComparisonJSONPreservesTheExplicitBaseAndPreciseClock() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["child":"1.0.0"]))
-        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-03T12:00:00.123456Z"),capture=DependencyComparisonCapture()
+        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-08T12:00:00.123456Z"),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{_,_ in bytes})
         let adapter=RepositoryCheckReport(report,head:base,checkerVersion:"fixture",dependencyComparison:capture.value)
         XCTAssertEqual(adapter.exitCode,1)
@@ -211,7 +211,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
         let evidence=try XCTUnwrap(json["dependencyComparison"] as? [String:Any])
         XCTAssertEqual(evidence["baseCommit"] as? String,base)
         let versions=try XCTUnwrap(evidence["introduced"] as? [[String:Any]])
-        XCTAssertEqual(versions.first?["publishedAt"] as? String,"2026-10-03T12:00:00.123456Z")
+        XCTAssertEqual(versions.first?["publishedAt"] as? String,"2026-10-08T12:00:00.123456Z")
         XCTAssertEqual(versions.first?["eligibleAt"] as? String,"2026-10-10T12:00:00.123456Z")
         XCTAssertTrue(adapter.text.contains(base))
     }

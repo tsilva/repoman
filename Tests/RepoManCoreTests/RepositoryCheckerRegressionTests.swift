@@ -93,6 +93,62 @@ final class RepositoryCheckerRegressionTests: XCTestCase {
         XCTAssertEqual(conditional.status(for: "files.projectReferences"), .incomplete)
     }
 
+    func testJobConditionAndWorkflowRunRefResolveLocalProjectReferences() async throws {
+        try write("scripts/check.py", "pass")
+        let cases = [
+            (
+                "workflow_dispatch:\n  workflow_call:",
+                "",
+                ">-\n      github.ref == 'refs/heads/main' &&\n      !inputs.promote"
+            ),
+            (
+                "workflow_run:\n    workflows: [Delivery]\n    types: [completed]\n  workflow_dispatch:",
+                "\n        with:\n            ref: ${{ github.event.workflow_run.head_sha || github.sha }}",
+                "github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'"
+            )
+        ]
+        for (triggers, checkout, condition) in cases {
+            try write(".github/workflows/ci.yml", """
+            on:
+              \(triggers)
+            jobs:
+              check:
+                if: \(condition)
+                steps:
+                  - uses: actions/checkout@sha\(checkout)
+                  - run: python3 scripts/check.py
+            """)
+            let healthy = try await inspect("files.projectReferences")
+            XCTAssertEqual(healthy.status(for: "files.projectReferences"), .passed)
+            try FileManager.default.removeItem(at: root.appendingPathComponent("scripts/check.py"))
+            let missing = try await inspect("files.projectReferences")
+            XCTAssertEqual(missing.status(for: "files.projectReferences"), .findings)
+            XCTAssertTrue(missing.findings().first?.evidence.contains("scripts/check.py is missing") == true)
+            try write("scripts/check.py", "pass")
+        }
+    }
+
+    func testWorkflowRunRefRequiresSupportedTriggerAndExactSelector() async throws {
+        for (event, expression) in [
+            ("push", "github.event.workflow_run.head_sha || github.sha"),
+            ("workflow_run", "github.event.workflow_run.head_sha || inputs.ref"),
+        ] {
+            try write(".github/workflows/ci.yml", """
+            on: \(event)
+            jobs:
+              check:
+                steps:
+                  - uses: actions/checkout@sha
+                    with:
+                      ref: ${{ \(expression) }}
+                  - run: python3 scripts/check.py
+            """)
+            let report = try await inspect("files.projectReferences")
+            XCTAssertEqual(report.status(for: "files.projectReferences"), .incomplete)
+            XCTAssertTrue(report.findings().isEmpty)
+        }
+    }
+
     func testUnknownCheckoutKeepsKnownMissingReferences() async throws {
         try workflow("""
               - uses: actions/checkout@sha

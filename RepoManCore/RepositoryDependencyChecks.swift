@@ -196,13 +196,15 @@ enum RepositoryDependencyChecks {
         guard let value = InspectionConfig.scalar(value) else { return false }
         if let duration = CheckSupport.captures(value, #"^(\d+)\s+(hours?|days?|weeks?)$"#).first, let count = Double(duration[1]), count.isFinite {
             let hours = count * (duration[2].hasPrefix("week") ? 168 : duration[2].hasPrefix("day") ? 24 : 1)
-            return hours >= 168
+            return hours >= Double(RepositoryReleaseAgeChecks.minimumAgeHours)
         }
-        if value == "P7D" { return true }
+        if let duration = CheckSupport.captures(value, #"^P(\d+)D$"#).first, let days = Int(duration[1]) {
+            return days >= RepositoryReleaseAgeChecks.minimumAgeDays
+        }
         let formatter = ISO8601DateFormatter()
-        if let date = formatter.date(from: value) { return now.timeIntervalSince(date) >= 7 * 86_400 }
+        if let date = formatter.date(from: value) { return now.timeIntervalSince(date) >= Double(RepositoryReleaseAgeChecks.minimumAgeSeconds) }
         let dateOnly = DateFormatter(); dateOnly.dateFormat = "yyyy-MM-dd"; dateOnly.locale = Locale(identifier: "en_US_POSIX"); dateOnly.timeZone = TimeZone(secondsFromGMT: 0)
-        return dateOnly.date(from: value).map { now.timeIntervalSince($0) >= 7 * 86_400 } ?? false
+        return dateOnly.date(from: value).map { now.timeIntervalSince($0) >= Double(RepositoryReleaseAgeChecks.minimumAgeSeconds) } ?? false
     }
     private static func safeguardFindings(_ context: RepositoryInspectionContext) throws -> [RepositoryFinding] {
         var findings: [RepositoryFinding] = []
@@ -221,26 +223,26 @@ enum RepositoryDependencyChecks {
                         if try context.exists(prefix + "pnpm-workspace.yaml") { workspace.merge(try context.yaml(prefix + "pnpm-workspace.yaml").values) { _, new in new } }
                     }
                     if name == "pnpm" {
-                        if (Int(InspectionConfig.scalar(workspace["minimumReleaseAge"]) ?? "") ?? 0) < 10080 { reasons.append("pnpm-workspace.yaml lacks minimumReleaseAge >= 10080 minutes (seven days).") }
+                        if (Int(InspectionConfig.scalar(workspace["minimumReleaseAge"]) ?? "") ?? 0) < RepositoryReleaseAgeChecks.minimumAgeMinutes { reasons.append("pnpm-workspace.yaml lacks minimumReleaseAge >= 2880 minutes (48 hours).") }
                         if InspectionConfig.scalar(workspace["blockExoticSubdeps"]) != "true" { reasons.append("pnpm-workspace.yaml lacks blockExoticSubdeps: true.") }
                         var declared = (try json(context, path))["packageManager"] as? String
                         if declared == nil, try context.exists("package.json") { declared = (try json(context, "package.json"))["packageManager"] as? String }
                         if declared?.hasPrefix("pnpm@10.") == true {
-                            if (Int(InspectionConfig.scalar(rc["minimum-release-age"]) ?? "") ?? 0) < 10080 { reasons.append("pnpm 10 .npmrc lacks minimum-release-age >= 10080 minutes (seven days).") }
+                            if (Int(InspectionConfig.scalar(rc["minimum-release-age"]) ?? "") ?? 0) < RepositoryReleaseAgeChecks.minimumAgeMinutes { reasons.append("pnpm 10 .npmrc lacks minimum-release-age >= 2880 minutes (48 hours).") }
                             if InspectionConfig.scalar(rc["block-exotic-subdeps"]) != "true" { reasons.append("pnpm 10 .npmrc lacks block-exotic-subdeps=true.") }
                         }
                     } else {
                         // npm expresses its relative age cutoff in days; pnpm uses minutes.
                         let age = Double(InspectionConfig.scalar(rc["min-release-age"]) ?? "") ?? 0
-                        if !age.isFinite || age < 7 { reasons.append("npm .npmrc lacks min-release-age >= 7 days.") }
+                        if !age.isFinite || age < Double(RepositoryReleaseAgeChecks.minimumAgeDays) { reasons.append("npm .npmrc lacks min-release-age >= 2 days.") }
                         if InspectionConfig.scalar(rc["ignore-scripts"]) != "true" { reasons.append("npm lifecycle scripts are enabled; document an exception if they are required.") }
                     }
                 }
             } else if path.hasSuffix("pyproject.toml") {
                 let config = try uvConfig(context, path)
-                if !safeCutoff(config.values["tool.uv.exclude-newer"], now: context.snapshot.checkedAt) { reasons.append("Effective uv configuration lacks a dependency cutoff of at least seven days.") }
+                if !safeCutoff(config.values["tool.uv.exclude-newer"], now: context.snapshot.checkedAt) { reasons.append("Effective uv configuration lacks a dependency cutoff of at least 48 hours.") }
                 if let pipCutoff = config.values["tool.uv.pip.exclude-newer"], !safeCutoff(pipCutoff, now: context.snapshot.checkedAt) {
-                    reasons.append("The uv pip cutoff overrides the seven-day dependency policy.")
+                    reasons.append("The uv pip cutoff overrides the 48-hour dependency policy.")
                 }
                 let project = try uvProjectManifest(context, path)
                 let metadata = try context.toml(project)
@@ -270,9 +272,9 @@ enum RepositoryDependencyChecks {
                                 for install in CheckSupport.captures(command, #"\b(npm|pnpm)\s+(?:ci|install)\b((?:[^;&|\n"'\\]|"[^"\n]*"|'[^'\n]*'|\\[^\n])*)"#) {
                                     let npm = install[1] == "npm"
                                     let flag = npm ? "--min-release-age" : "--minimum-release-age"
-                                    let minimum = npm ? 7.0 : 10080.0
+                                    let minimum = npm ? Double(RepositoryReleaseAgeChecks.minimumAgeDays) : Double(RepositoryReleaseAgeChecks.minimumAgeMinutes)
                                     for age in CheckSupport.captures(install[2], flag + #"(?:=|\s+)["']?(-?\d+(?:\.\d+)?)["']?(?=\s|$)"#) where (Double(age[1]) ?? 0) < minimum {
-                                        let units = npm ? "7 days" : "10080 minutes (seven days)"
+                                        let units = npm ? "2 days" : "2880 minutes (48 hours)"
                                         reasons.append("\(workflow) overrides \(install[1]) dependency age below \(units).")
                                     }
                                 }
@@ -282,13 +284,13 @@ enum RepositoryDependencyChecks {
                             }
                             if CheckSupport.matches(command, #"\buv\s+(?:sync|lock|add|pip\s+install)\b"#) {
                                 for age in CheckSupport.captures(command, #"--exclude-newer(?:=|\s+)("[^"]+"|'[^']+'|\S+)"#) where !safeCutoff(age[1], now: context.snapshot.checkedAt) {
-                                    reasons.append("\(workflow) overrides the uv dependency age below seven days.")
+                                    reasons.append("\(workflow) overrides the uv dependency age below 48 hours.")
                                 }
                                 if CheckSupport.matches(command, #"--no-config\b"#) { reasons.append("\(workflow) disables repository-owned uv configuration.") }
                             }
                             if CheckSupport.matches(command, #"\bbun\s+(?:ci|install|add|update)\b"#) {
-                                for age in CheckSupport.captures(command, #"--minimum-release-age(?:=|\s+)(\d+)"#) where (Int(age[1]) ?? 0) < 604800 {
-                                    reasons.append("\(workflow) overrides the Bun dependency age below seven days.")
+                                for age in CheckSupport.captures(command, #"--minimum-release-age(?:=|\s+)(\d+)"#) where (Int(age[1]) ?? 0) < RepositoryReleaseAgeChecks.minimumAgeSeconds {
+                                    reasons.append("\(workflow) overrides the Bun dependency age below 48 hours.")
                                 }
                                 if CheckSupport.matches(command, #"--ignore-scripts=false\b"#) {
                                     reasons.append("\(workflow) explicitly enables Bun lifecycle scripts.")
@@ -324,14 +326,14 @@ enum RepositoryDependencyChecks {
         let rawAge = config["install.minimumReleaseAge"] ?? "0"
         guard CheckSupport.matches(rawAge, #"^\d(?:_?\d)*$"#) else { throw InspectionError.blocked("Unsupported Bun minimumReleaseAge value.") }
         let age = rawAge.replacingOccurrences(of: "_", with: "")
-        if (Int(age) ?? 0) < 604800 { reasons.append("bunfig.toml lacks install.minimumReleaseAge >= 604800 seconds (seven days).") }
+        if (Int(age) ?? 0) < RepositoryReleaseAgeChecks.minimumAgeSeconds { reasons.append("bunfig.toml lacks install.minimumReleaseAge >= 172800 seconds (48 hours).") }
         let ignoreScripts = config["install.ignoreScripts"] ?? rc["ignore-scripts"]
         if ignoreScripts != "true" {
             reasons.append("Bun lifecycle scripts are not disabled with install.ignoreScripts = true or .npmrc ignore-scripts=true; document an exception if they are required.")
         }
         if let excludes = config["install.minimumReleaseAgeExcludes"],
            !CheckSupport.matches(excludes, #"^\[\s*\]$"#) {
-            reasons.append("Bun minimumReleaseAgeExcludes bypasses the seven-day dependency policy; review and document exceptions.")
+            reasons.append("Bun minimumReleaseAgeExcludes bypasses the 48-hour dependency policy; review and document exceptions.")
         }
         return reasons
     }

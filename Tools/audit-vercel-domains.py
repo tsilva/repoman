@@ -6,6 +6,7 @@ No environment variables or credentials are requested. Does not edit repositorie
 """
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 import subprocess
@@ -22,9 +23,17 @@ def command(arguments, *, directory=None):
     return result.stdout
 
 
+def vercel_command(arguments):
+    executable = os.environ.get("REPOMAN_VERCEL_EXECUTABLE", "vercel")
+    if "REPOMAN_VERCEL_EXECUTABLE" in os.environ and not (
+        os.path.isabs(executable) and Path(executable).is_file() and os.access(executable, os.X_OK)
+    ):
+        raise RuntimeError("The selected Vercel executable is unavailable")
+    return command([executable, *arguments])
+
+
 def vercel_api(endpoint, team):
-    value = json.loads(command(["vercel", "api", endpoint, "--scope", team, "--paginate", "--raw"]))
-    return value
+    return json.loads(vercel_command(["api", endpoint, "--scope", team, "--paginate", "--raw"]))
 
 
 def github_repository(remote):
@@ -185,7 +194,8 @@ def read_manifest(source):
             or obj.get("version", 1) != 1):
         raise ValueError("Unsupported JSON manifest version")
     if not set(obj) <= {"version", "short-name", "tagline", "github-url", "vercel-project-id", "websites",
-                       "ci", "exceptions", "notebooks", "stashAgeDays", "maximumTrackedFileBytes"}:
+                       "ci", "exceptions", "notebooks", "stashAgeDays", "maximumTrackedFileBytes", "requiredFiles",
+                       "staleBranchAgeDays", "generatedFilePaths", "websitePolicy", "privateNamePrefixes"}:
         raise ValueError("Unknown manifest fields")
     project_id = obj.get("vercel-project-id")
     if "vercel-project-id" in obj and (not isinstance(project_id, str) or not re.fullmatch(r"prj_[A-Za-z0-9]{1,124}", project_id)):
@@ -266,7 +276,7 @@ def main():
     try:
         teams = args.team
         if teams is None:
-            payload = json.loads(command(["vercel", "teams", "ls", "--format", "json"]))
+            payload = json.loads(vercel_command(["teams", "ls", "--format", "json"]))
             if payload.get("pagination", {}).get("next") is not None:
                 raise RuntimeError("Team listing is paginated; pass each team explicitly with --team")
             teams = [team["slug"] for team in payload["teams"]]

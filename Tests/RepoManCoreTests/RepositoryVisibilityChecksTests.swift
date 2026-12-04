@@ -121,6 +121,23 @@ final class RepositoryVisibilityChecksTests: XCTestCase {
         XCTAssertEqual(report.findings().map(\.subject), ["owner/private-backup"])
     }
 
+    func testSharedPrefixesRemainActiveWithLocalPrefixesAndBuiltIn() async throws {
+        let shared = root.appendingPathComponent(".github")
+        let checkout = root.appendingPathComponent("project")
+        _ = try GitRunner.run(["init", "-b", "main", shared.path], at: root)
+        _ = try GitRunner.run(["init", "-b", "main", checkout.path], at: root)
+        _ = try GitRunner.run(["remote", "add", "origin", "https://github.com/owner/.github.git"], at: shared)
+        for (remote, name) in [("origin", "TEAM-one"), ("backup", "private-two"), ("publish", "confidential-three")] {
+            _ = try GitRunner.run(["remote", "add", remote, "https://github.com/owner/\(name).git"], at: checkout)
+        }
+        try #"{"privateNamePrefixes":["team-"]}"#.write(to: shared.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        try #"{"privateNamePrefixes":["confidential-"]}"#.write(to: checkout.appendingPathComponent(".repoman.json"), atomically: true, encoding: .utf8)
+        let report = await catalog { _ in .public }.inspect(try GitRepositoryScanner.scan(checkout))
+        XCTAssertEqual(Set(report.findings().map(\.subject)), ["owner/TEAM-one", "owner/private-two", "owner/confidential-three"])
+        XCTAssertTrue(report.findings().allSatisfy { $0.severity == .blocked })
+        XCTAssertEqual(report.coverage.first { $0.id == "sharedPolicy" }?.status, "passed")
+    }
+
     func testFailedLookupPreservesOtherRemoteFindings() async throws {
         let repo = try snapshot("https://github.com/owner/private-unreadable.git")
         _ = try GitRunner.run(["remote", "add", "backup", "https://github.com/owner/private-public.git"], at: root)

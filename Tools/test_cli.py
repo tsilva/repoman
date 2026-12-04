@@ -48,6 +48,248 @@ class CLITests(unittest.TestCase):
     def check(self, *args):
         return self.cli('check', '--repo', str(self.repo), '--format', 'json', *args)
 
+    def test_production_delivery_checks_correlate_published_and_live_evidence(self):
+        project, team, repo_id = 'prj_fixture', 'team_fixture', 12345
+        workflow = '.github/workflows/production-delivery.yml'
+        shared = Path(self.temp.name) / '.github'
+        shared.mkdir()
+
+        def git_shared(*args):
+            return subprocess.check_output(['git', '-C', str(shared), *args], env=self.env, stderr=subprocess.DEVNULL)
+
+        def write(root, path, text):
+            destination = root / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_text(text)
+
+        shared_scripts = '.github/actions/production-delivery'
+        git_shared('init', '-b', 'main')
+        git_shared('remote', 'add', 'origin', 'https://github.com/tsilva/.github.git')
+        write(shared, workflow, textwrap.dedent('''\
+            on: workflow_call
+            permissions:
+              id-token: write
+            jobs:
+              sync:
+                environment: Production
+                steps:
+                  - run: |
+                      test -n "$ACTIONS_ID_TOKEN_REQUEST_URL"
+                      test "$job_workflow_ref"
+                  - run: python3 trusted-delivery/.github/actions/production-delivery/production_delivery.py sync
+            '''))
+        write(shared, shared_scripts + '/production_delivery.py', textwrap.dedent('''\
+            from pathlib import Path
+            import json, os
+            config = json.loads(Path("apps.json").read_text())[os.environ["GITHUB_REPOSITORY_ID"]]
+            request = ("/api/v1/auth/jwt-auth/login", "prod", os.environ["SHARED_DELIVERY_REVISION"])
+            names = config["secretNames"]
+            '''))
+        write(shared, shared_scripts + '/apps.json', json.dumps({str(repo_id): {
+            'repository': 'fixture/site', 'githubRepositoryId': repo_id, 'destination': 'vercel',
+            'identityId': '11111111-2222-3333-4444-555555555555',
+            'infisicalProjectId': '11111111-2222-3333-4444-555555555556',
+            'secretNames': ['APP_TOKEN', 'PUBLIC_FLAG'], 'configNames': ['PUBLIC_FLAG'],
+            'vercelProjectId': project, 'vercelTeamId': team,
+        }}))
+        git_shared('add', '.')
+        git_shared('commit', '-m', 'Trusted delivery fixture')
+        revision = git_shared('rev-parse', 'HEAD').decode().strip()
+
+        self.git('remote', 'add', 'origin', 'https://github.com/fixture/site.git')
+        write(self.repo, workflow, textwrap.dedent(f'''\
+            on: workflow_dispatch
+            permissions:
+              contents: read
+            jobs:
+              sync:
+                permissions:
+                  id-token: write
+                uses: tsilva/.github/{workflow}@{revision}
+              publish:
+                needs: sync
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@{revision}
+                  - name: Build fixture
+                    run: vercel build --prod
+                  - name: Upload fixture
+                    run: vercel deploy --prebuilt --prod --meta "prebuiltCommit=$GITHUB_SHA" --meta "prebuiltRun=$GITHUB_RUN_ID"
+            '''))
+        write(self.repo, 'vercel.json', '{"git":{"deploymentEnabled":true}}')
+        write(self.repo, 'apps/site/vercel.json', '{"git":{"deploymentEnabled":false}}')
+        write(self.repo, '.repoman.json', json.dumps({'version': 1, 'productionVariableExceptions': {
+            project: {'NATIVE_TOKEN': {'type': 'secret', 'source': 'Fixture integration',
+                                       'ownerApproval': 'https://github.com/fixture/site/issues/12'}},
+        }}))
+        self.git('add', '.')
+        self.git('commit', '-m', 'Published production fixture')
+        sha = self.git('rev-parse', 'HEAD').decode().strip()
+        write(self.repo, 'apps/site/vercel.json', '{"git":{"deploymentEnabled":true}}')
+        write(self.repo, workflow, 'Uncommitted edits are unrelated to the published configuration.\n')
+
+        bin_path = Path(self.temp.name) / 'bin'
+        fixture_path = Path(self.temp.name) / 'metadata.json'
+        fake = textwrap.dedent('''\
+            #!/usr/bin/python3
+            import json, os, sys
+            from pathlib import Path
+            fixture = json.loads(Path(os.environ["REPOMAN_TEST_METADATA"]).read_text())
+            command = Path(sys.argv[0]).name
+            path = next((arg for arg in sys.argv[1:] if arg.startswith("/v") or arg.startswith("/repos/")), None)
+            if command == "gh":
+                if path == "/repos/fixture/site/actions/runs/42":
+                    reply = fixture["run"]
+                elif path == "/repos/fixture/site/actions/runs/42/attempts/1/jobs":
+                    reply = fixture["jobs"]
+                elif any("nameWithOwner databaseId" in arg for arg in sys.argv[1:]):
+                    reply = fixture["head"]
+                else:
+                    raise SystemExit(2)
+            elif path and path.startswith("/v2/teams"):
+                reply = {"teams": [{"id": "team_fixture", "slug": "fixture"}], "pagination": {"next": None}}
+            elif path and path.startswith("/v9/projects?") and sys.argv[-1] == "--production-metadata":
+                reply = {"projects": [fixture["project"]], "pagination": {"next": None}}
+            elif sys.argv[1:] == ["production-deployment", "--project", "prj_fixture"]:
+                reply = {"productionTarget": fixture["deployment"]}
+            else:
+                raise SystemExit(2)
+            print(json.dumps(reply))
+            ''')
+        for program in ('gh', 'metadata-reader'):
+            write(bin_path, program, fake)
+            (bin_path / program).chmod(0o755)
+        self.env.update(PATH=str(bin_path) + os.pathsep + os.environ['PATH'],
+                        REPOMAN_TEST_METADATA=str(fixture_path), REPOMAN_VERCEL_EXECUTABLE=str(bin_path / 'metadata-reader'))
+        self.env.pop('INFISICAL_AGENT_VAULT_URL', None)
+        self.env.pop('REPOMAN_GITHUB_AGENT_VAULT', None)
+        repository = {'id': repo_id}
+        info = {
+            'head': {'data': {'repository': {'nameWithOwner': 'fixture/site', 'databaseId': repo_id,
+                    'defaultBranchRef': {'name': 'main', 'target': {'oid': sha}}}}},
+            'run': {'id': 42, 'status': 'completed', 'conclusion': 'success', 'head_branch': 'main',
+                    'head_sha': sha, 'repository': repository, 'head_repository': repository,
+                    'path': workflow, 'run_attempt': 1},
+            'jobs': {'total_count': 1, 'jobs': [{
+                'run_id': 42, 'head_sha': sha, 'conclusion': 'success',
+                'steps': [
+                    {'name': 'Build fixture', 'conclusion': 'success', 'completed_at': '2026-01-01T00:00:01Z'},
+                    {'name': 'Upload fixture', 'conclusion': 'success',
+                     'started_at': '2026-01-01T00:00:02Z', 'completed_at': '2026-01-01T00:00:04Z'},
+                ],
+            }]},
+            'project': {'id': project, 'accountId': team, 'rootDirectory': 'apps/site',
+                        'link': {'type': 'github', 'org': 'fixture', 'repo': 'site'},
+                        'requireSeparateValues': True,
+                        'env': [{'key': key, 'type': kind, 'visibility': visibility,
+                                 'target': ['production'], 'scoped': False}
+                                for key, kind, visibility in [('APP_TOKEN', 'sensitive', 'secret'),
+                                    ('NATIVE_TOKEN', 'sensitive', 'secret'), ('PUBLIC_FLAG', 'encrypted', 'config')]],
+                        'productionTarget': {'id': 'dpl_fixture', 'projectId': project, 'readyState': 'READY',
+                                             'aliasAssigned': True, 'prebuilt': True, 'createdAt': 1767225603000,
+                                             'prebuiltRun': '42', 'prebuiltCommit': sha}},
+        }
+        ids = ['production.' + suffix for suffix in
+               ['delivery', 'vercelVariables', 'vercelSeparation', 'vercelGit', 'vercelProvenance']]
+        info['deployment'] = dict(info['project']['productionTarget'])
+        del info['project']['productionTarget']['prebuilt']
+        original_info = json.dumps(info)
+
+        def report(expected_exit):
+            fixture_path.write_text(json.dumps(info))
+            result = self.check('--remote', *(arg for item in ids for arg in ('--check', item)))
+            self.assertEqual(result.returncode, expected_exit, result.stderr + result.stdout)
+            return {row['id']: row for row in json.loads(result.stdout)['checks']}
+
+        result = report(0)
+        self.assertEqual([result[item]['status'] for item in ids], ['passed'] * len(ids), result)
+        self.assertIn(project + '/NATIVE_TOKEN', result[ids[1]]['exceptions'])
+
+        info['project']['productionTarget']['prebuilt'] = False
+        info['project']['env'][0].update(type='encrypted', visibility='config', target=['production', 'preview'])
+        info['project']['env'].append({'key': 'UNMANAGED', 'type': 'sensitive', 'target': ['production'], 'scoped': False})
+        del info['project']['requireSeparateValues']
+        result = report(1)
+        self.assertEqual([result[item]['status'] for item in ids], ['passed', 'findings', 'incomplete', 'passed', 'findings'])
+        self.assertEqual([finding['subject'] for finding in result[ids[1]]['findings']],
+                         [project + '/APP_TOKEN', project + '/UNMANAGED'])
+        self.assertIn('classified as Secret', result[ids[1]]['findings'][0]['evidence'])
+        self.assertIn('dpl_fixture', result[ids[4]]['findings'][0]['evidence'])
+
+        info['project']['env'] = None
+        info['project']['link'] = None
+        info['project']['requireSeparateValues'] = True
+        info['project']['productionTarget']['prebuilt'] = True
+        info['run']['head_sha'] = 'f' * 40
+        self.assertEqual([row['status'] for row in report(3).values()],
+                         ['passed', 'incomplete', 'passed', 'passed', 'incomplete'])
+
+        del info['project']['link']
+        info['project']['rootDirectory'] = None
+        self.assertEqual(report(3)[ids[3]]['status'], 'incomplete')
+
+        fallback_marker = Path(self.temp.name) / 'native-vercel-called'
+        write(bin_path, 'vercel', '#!/usr/bin/python3\nfrom pathlib import Path\n'
+              + f'Path({str(fallback_marker)!r}).touch()\n')
+        (bin_path / 'vercel').chmod(0o755)
+        self.env['REPOMAN_VERCEL_EXECUTABLE'] = str(bin_path / 'unavailable-reader')
+        self.assertEqual([row['status'] for row in report(3).values()],
+                         ['passed', 'incomplete', 'incomplete', 'incomplete', 'incomplete'])
+        self.assertFalse(fallback_marker.exists())
+
+        self.env['REPOMAN_VERCEL_EXECUTABLE'] = str(bin_path / 'metadata-reader')
+        info = json.loads(original_info)
+        called_workflow = '.github/workflows/prebuilt-delivery.yml'
+        write(self.repo, workflow, textwrap.dedent(f'''\
+            on: workflow_dispatch
+            jobs:
+              sync:
+                permissions:
+                  id-token: write
+                uses: tsilva/.github/{workflow}@{revision}
+              publish:
+                needs: sync
+                uses: ./{called_workflow}
+            '''))
+        write(self.repo, called_workflow, textwrap.dedent(f'''\
+            on: workflow_call
+            jobs:
+              stage:
+                runs-on: ubuntu-latest
+                steps:
+                  - uses: actions/checkout@{revision}
+                  - name: Build fixture
+                    run: vercel build --prod
+                  - name: Upload fixture
+                    run: |
+                      result=$(vercel deploy --prebuilt --prod --meta "prebuiltCommit=$GITHUB_SHA" \\
+                        --meta "prebuiltRun=$GITHUB_RUN_ID" --meta "prebuiltRunAttempt=$GITHUB_RUN_ATTEMPT")
+            '''))
+        self.git('add', workflow, called_workflow)
+        self.git('commit', '-m', 'Use a same-repository reusable delivery workflow')
+        sha = self.git('rev-parse', 'HEAD').decode().strip()
+        write(self.repo, called_workflow, 'Uncommitted edits are unrelated to the original build.')
+        info['head']['data']['repository']['defaultBranchRef']['target']['oid'] = sha
+        reference = {'path': f'fixture/site/{called_workflow}@{sha}', 'sha': sha, 'ref': 'refs/heads/main'}
+        info['run'].update(head_sha=sha, run_attempt=2, referenced_workflows=[reference])
+        job = info['jobs']['jobs'][0]
+        job.update(name='publish / stage', head_sha=sha, status='completed', conclusion='failure')
+        for target in (info['project']['productionTarget'], info['deployment']):
+            target.update(prebuiltCommit=sha, prebuiltRunAttempt='1')
+        self.assertEqual(report(0)[ids[4]]['status'], 'passed')
+
+        reference['sha'] = 'f' * 40
+        self.assertEqual(report(3)[ids[4]]['status'], 'incomplete')
+        reference['sha'] = sha
+        info['deployment']['prebuiltRunAttempt'] = '2'
+        self.assertEqual(report(3)[ids[4]]['status'], 'incomplete')
+        info['deployment']['prebuiltRunAttempt'] = '1'
+        job['name'] = 'other / stage'
+        self.assertEqual(report(3)[ids[4]]['status'], 'incomplete')
+        job['name'] = 'publish / stage'
+        job['steps'][1]['conclusion'] = 'skipped'
+        self.assertEqual(report(3)[ids[4]]['status'], 'incomplete')
+
     def test_branding_skips_private_and_sandbox_repository_names(self):
         ids = ('--check', 'branding.assets', '--check', 'branding.provenance')
         self.git('remote', 'add', 'origin', 'https://github.com/fixture/Private-example.git')
@@ -114,7 +356,7 @@ class CLITests(unittest.TestCase):
         write('README.md', b'![Logo][brand]\n\n[brand]: ./logo.png\n')
         source_path = 'image-assets/sources/logo-source.png'
         source = {'path': source_path, 'sha256': write(source_path, png(64, 64, credentials=True)),
-                  'model': 'gpt-image-2.5-sunburst-2026-09-08', 'generatedAt': '2026-09-08T10:00:00Z',
+                  'model': 'codex/gpt-image-2.6', 'generatedAt': '2026-09-08T10:00:00Z',
                   'evidence': 'Fixture generation receipt'}
         paths = [('readme-logo', 'logo.png', png(16, 16)),
                  ('favicon', 'public/favicon.svg', b'<svg xmlns="http://www.w3.org/2000/svg"/>'),
@@ -141,7 +383,7 @@ class CLITests(unittest.TestCase):
         write(record_path, json.dumps(record).encode())
         self.assertEqual(check(3)['branding.provenance']['status'], 'incomplete')
 
-        source['model'] = 'gpt-image-2'
+        source['model'] = 'gpt-image-2.5-sunburst-2026-09-08'
         write(record_path, json.dumps(record).encode())
         (self.repo / 'logo.png').write_bytes(png(32, 32))
         (self.repo / 'README.md').write_text('<!-- ![Logo](logo.png) -->\n![Logo](Logo.png)\n')
@@ -249,7 +491,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(evidence['baseCommit'], base)
         self.assertEqual(evidence['candidateHead'], base)
         self.assertTrue(evidence['includesWorkingTree'])
-        self.assertEqual(evidence['minimumAgeDays'], 7)
+        self.assertEqual(evidence['minimumAgeDays'], 2)
         self.assertEqual(evidence['introduced'], [])
         self.assertEqual({x['side'] for x in evidence['inputs']}, {'base', 'candidate'})
         self.assertTrue(all(len(x['sha256']) == 64 for x in evidence['inputs']))
@@ -311,15 +553,72 @@ class CLITests(unittest.TestCase):
         self.assertEqual(result['status'], 'skipped')
 
     def test_clean_findings_and_fresh_repair(self):
-        clean = self.check('--check', 'files.readme')
+        (self.repo / '.gitignore').touch()
+        (self.repo / 'COPYING.txt').touch()
+        clean = self.check('--check', 'files.required')
         self.assertEqual(clean.returncode, 0, clean.stderr)
         self.assertEqual(json.loads(clean.stdout)['checks'][0]['status'], 'passed')
         (self.repo / 'README.md').unlink()
-        missing = self.check('--check', 'files.readme')
+        (self.repo / 'COPYING.txt').unlink()
+        missing = self.check('--check', 'files.required')
         self.assertEqual(missing.returncode, 1)
-        self.assertTrue(json.loads(missing.stdout)['checks'][0]['findings'][0]['id'])
+        findings = json.loads(missing.stdout)['checks'][0]['findings']
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]['evidence'], 'Missing at the repository root: README, LICENSE.')
         (self.repo / 'README.md').write_text('Repaired\n')
-        self.assertEqual(self.check('--check', 'files.readme').returncode, 0)
+        repaired = self.check('--check', 'files.required')
+        self.assertEqual(repaired.returncode, 0, repaired.stderr)
+        check = json.loads(repaired.stdout)['checks'][0]
+        self.assertEqual(check['status'], 'information')
+        self.assertEqual(check['findings'][0]['evidence'], 'Missing at the repository root: LICENSE.')
+
+    def test_required_files_is_the_only_root_file_presence_check_in_the_catalog(self):
+        listed = self.cli('--list-checks')
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        ids = {line.split('\t', 1)[0] for line in listed.stdout.splitlines()}
+        self.assertIn('files.required', ids)
+        for legacy_id in ('files.readme', 'files.gitignore', 'files.license'):
+            self.assertNotIn(legacy_id, ids)
+            selected = self.check('--check', legacy_id)
+            self.assertEqual(selected.returncode, 0, selected.stderr)
+            check = json.loads(selected.stdout)['checks'][0]
+            self.assertEqual(check['id'], legacy_id)
+            self.assertEqual(check['status'], 'passed' if legacy_id == 'files.readme' else 'information')
+
+    def test_required_files_inherit_from_verified_sibling_and_allow_local_replacement(self):
+        self.git('remote', 'add', 'origin', 'https://github.com/fixture/project.git')
+        shared = self.repo.parent / '.github'
+        subprocess.run(['git', 'init', '-q', str(shared)], env=self.env, check=True)
+        subprocess.run(['git', '-C', str(shared), 'remote', 'add', 'origin', 'https://github.com/fixture/.github.git'],
+                       env=self.env, check=True)
+        shared_manifest = shared / '.repoman.json'
+        shared_manifest.write_text(json.dumps({'requiredFiles': [{'name': 'NOTICE', 'names': ['NOTICE'], 'severity': 'blocked'}]}))
+        local_manifest = self.repo / '.repoman.json'
+
+        def check():
+            result = self.check('--check', 'files.required')
+            report = json.loads(result.stdout)
+            shared_coverage = next(row for row in report['coverage'] if row['id'] == 'sharedPolicy')
+            return result.returncode, report['checks'][0], shared_coverage
+
+        code, inherited, coverage = check()
+        self.assertEqual((code, coverage['status']), (1, 'passed'))
+        self.assertIn('fixture/.github local working tree', coverage['reason'])
+        self.assertEqual(inherited['findings'][0]['evidence'], 'Missing at the repository root: NOTICE.')
+        self.assertEqual(inherited['findings'][0]['severity'], 'blocked')
+        local_manifest.write_text('{"version":1,"websites":{}}')
+        self.assertEqual(check()[1]['findings'], inherited['findings'])
+        local_manifest.write_text('{"requiredFiles":[]}')
+        self.assertEqual(check()[1]['status'], 'passed')
+        shared_manifest.write_text('{"requiredFiles":[],"requiredFiles":[]}')
+        self.assertEqual(check()[1]['status'], 'passed')
+        local_manifest.unlink()
+        code, result, coverage = check()
+        self.assertEqual((code, result['status'], coverage['status']), (3, 'incomplete', 'incomplete'))
+
+        subprocess.run(['git', '-C', str(shared), 'remote', 'set-url', 'origin', 'https://github.com/other/.github.git'],
+                       env=self.env, check=True)
+        self.assertEqual(check()[2]['status'], 'skipped')
 
     def test_information_is_visible_without_failing_a_scan(self):
         linked = Path(self.temp.name) / 'linked'

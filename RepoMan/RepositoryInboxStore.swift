@@ -3,8 +3,14 @@ import Foundation
 
 @MainActor
 final class RepositoryInboxStore: ObservableObject {
+    private static let starsPreference = "starredInboxTaskIDs"
+
     enum SidebarSort: String, CaseIterable {
         case openTasks = "Open todos", name = "Name"
+    }
+
+    enum TaskFilter: String, CaseIterable {
+        case open = "Open", all = "All", starred = "Starred"
     }
 
     enum SidebarStatus: Equatable {
@@ -56,9 +62,10 @@ final class RepositoryInboxStore: ObservableObject {
     }
 
     @Published var search = ""
-    @Published var showAll = false
+    @Published var taskFilter: TaskFilter = .open
     @Published var expandedTaskIDs: Set<String> = []
     @Published var repositoryID: String?
+    @Published var todoDrafts: [String: String] = [:]
     struct Entry: Identifiable, Sendable {
         let repositoryID: String
         let name: String
@@ -69,10 +76,16 @@ final class RepositoryInboxStore: ObservableObject {
         var id: String { repositoryID }
     }
 
-    struct UndoEdit {
+    struct UndoEdit: Sendable {
+        enum Kind: Sendable {
+            case completion
+            case addition
+            case reorder([Int: Int])
+        }
+
         let previous: RepositoryInbox
         let document: RepositoryInbox
-        var movedTaskIDs: [Int: Int] = [:]
+        let kind: Kind
     }
 
     @Published private(set) var entries: [Entry] = []
@@ -82,9 +95,52 @@ final class RepositoryInboxStore: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var undoEdit: UndoEdit?
     @Published private(set) var recentlyCompleted: Set<String> = []
+    @Published private var savedStars: Set<String>
+    @Published private var demoStars: Set<String> = []
+    private let defaults: UserDefaults
+    private var starsObserver: AnyCancellable?
     private var refreshID = UUID()
     private var demo = false
     private var policyCheckedAt: [String: Date] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        savedStars = Set(defaults.stringArray(forKey: Self.starsPreference) ?? [])
+        starsObserver = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: defaults)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    let latest = self.readSavedStars()
+                    if latest != self.savedStars { self.savedStars = latest }
+                }
+            }
+    }
+
+    func isStarred(_ task: RepositoryInboxTask, entry: Entry) -> Bool {
+        (demo ? demoStars : savedStars).contains(starKey(task, in: entry.id))
+    }
+
+    func visibleTasks(in entry: Entry) -> [RepositoryInboxTask] {
+        (entry.document?.tasks ?? []).filter { task in
+            guard search.isEmpty || "\(entry.name) \(task.title) \(task.notes)".localizedCaseInsensitiveContains(search) else {
+                return false
+            }
+            switch taskFilter {
+            case .open: return !task.isComplete || recentlyCompleted.contains("\(entry.id):\(task.id)")
+            case .all: return true
+            case .starred: return isStarred(task, entry: entry)
+            }
+        }
+    }
+
+    func toggleStar(_ task: RepositoryInboxTask, entry: Entry) {
+        guard !isSaving, let revision = entry.document?.revision,
+              entries.contains(where: { $0.id == entry.id && $0.document?.revision == revision }) else { return }
+        let key = starKey(task, in: entry.id)
+        updateStars { stars in
+            if stars.remove(key) == nil { stars.insert(key) }
+        }
+    }
 
     func refresh(repositories: [RepositorySnapshot], demo: Bool, force: Bool = false) async {
         guard !isSaving else { return }
@@ -119,7 +175,10 @@ final class RepositoryInboxStore: ObservableObject {
                         } else {
                             entry.editable = RepositoryInboxFile.editingAllowed(at: repository.url)
                         }
-                    } catch RepositoryInboxError.missing { entry.missing = true }
+                    } catch RepositoryInboxError.missing {
+                        entry.missing = true
+                        entry.editable = true
+                    }
                     catch { entry.error = error.localizedDescription }
                     return entry
                 }
@@ -169,12 +228,46 @@ final class RepositoryInboxStore: ObservableObject {
             entries[index].document = updated
             let key = "\(entry.id):\(task.id)"
             if complete { recentlyCompleted.insert(key) } else { recentlyCompleted.remove(key) }
-            undoEdit = UndoEdit(previous: document, document: updated)
+            undoEdit = UndoEdit(previous: document, document: updated, kind: .completion)
             message = demo ? "Sample change · \(entry.name)/INBOX.md" : "Saved to \(entry.name)/INBOX.md"
         } catch {
             self.error = error.localizedDescription
             message = nil
             undoEdit = nil
+        }
+    }
+
+    func addTodo(_ title: String, entry: Entry) async -> Bool {
+        guard repositoryID == entry.id, !isSaving, entry.editable else { return false }
+        guard let index = entries.firstIndex(where: {
+            $0.id == entry.id && $0.editable && $0.missing == entry.missing && $0.document?.revision == entry.document?.revision
+        }) else {
+            error = RepositoryInboxError.changed.localizedDescription
+            message = nil
+            return false
+        }
+        isSaving = true
+        refreshID = UUID()
+        isRefreshing = false
+        error = nil
+        defer { isSaving = false }
+        do {
+            let document = try entry.document ?? RepositoryInbox.empty(at: URL(fileURLWithPath: entry.id, isDirectory: true))
+            let updated = demo ? try document.addingTodo(title) : try await Task.detached(priority: .userInitiated) {
+                if entry.missing { return try RepositoryInboxFile.createAddingTodo(title, at: document.repositoryURL) }
+                return try RepositoryInboxFile.addTodo(title, in: document)
+            }.value
+            entries[index].document = updated
+            entries[index].missing = false
+            let mapping = Dictionary(uniqueKeysWithValues: zip(document.tasks, updated.tasks.dropFirst()).map { ($0.id, $1.id) })
+            remapTaskState(entryID: entry.id, mapping: mapping, from: document, to: updated)
+            undoEdit = UndoEdit(previous: document, document: updated, kind: .addition)
+            message = demo ? "Sample todo added" : "Added todo to \(entry.name)/INBOX.md"
+            return true
+        } catch {
+            self.error = error.localizedDescription
+            message = nil
+            return false
         }
     }
 
@@ -193,16 +286,22 @@ final class RepositoryInboxStore: ObservableObject {
         defer { isSaving = false }
         do {
             let restored = demo ? edit.previous : try await Task.detached(priority: .userInitiated) {
-                if !edit.movedTaskIDs.isEmpty {
-                    return try RepositoryInboxFile.undoMove(previous: edit.previous, current: edit.document)
+                switch edit.kind {
+                case .completion: return try RepositoryInboxFile.undo(previous: edit.previous, current: edit.document)
+                case .addition: return try RepositoryInboxFile.undoAddition(previous: edit.previous, current: edit.document)
+                case .reorder: return try RepositoryInboxFile.undoMove(previous: edit.previous, current: edit.document)
                 }
-                return try RepositoryInboxFile.undo(previous: edit.previous, current: edit.document)
             }.value
             if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index].document = restored }
-            if edit.movedTaskIDs.isEmpty {
+            switch edit.kind {
+            case .completion:
                 recentlyCompleted = recentlyCompleted.filter { !$0.hasPrefix(entry.id + ":") }
-            } else {
-                remapTaskState(entryID: entry.id, mapping: Dictionary(uniqueKeysWithValues: edit.movedTaskIDs.map { ($0.value, $0.key) }))
+            case .addition:
+                let mapping = Dictionary(uniqueKeysWithValues: zip(edit.document.tasks.dropFirst(), restored.tasks).map { ($0.id, $1.id) })
+                remapTaskState(entryID: entry.id, mapping: mapping, from: edit.document, to: restored)
+            case .reorder(let movedTaskIDs):
+                let inverse = Dictionary(uniqueKeysWithValues: movedTaskIDs.map { ($0.value, $0.key) })
+                remapTaskState(entryID: entry.id, mapping: inverse, from: edit.document, to: restored)
             }
             undoEdit = nil
             error = nil
@@ -234,8 +333,8 @@ final class RepositoryInboxStore: ObservableObject {
             guard let index = entries.firstIndex(where: { $0.id == entry.id }) else { return }
             entries[index].document = updated
             let mapping = Dictionary(uniqueKeysWithValues: zip(order, updated.tasks).map { ($0.id, $1.id) })
-            remapTaskState(entryID: entry.id, mapping: mapping)
-            undoEdit = UndoEdit(previous: document, document: updated, movedTaskIDs: mapping)
+            remapTaskState(entryID: entry.id, mapping: mapping, from: document, to: updated)
+            undoEdit = UndoEdit(previous: document, document: updated, kind: .reorder(mapping))
             message = demo ? "Sample order changed · \(entry.name)/INBOX.md" : "Order saved to \(entry.name)/INBOX.md"
         } catch {
             self.error = error.localizedDescription
@@ -244,24 +343,68 @@ final class RepositoryInboxStore: ObservableObject {
         }
     }
 
-    private func remapTaskState(entryID: String, mapping: [Int: Int]) {
+    private func remapTaskState(entryID: String, mapping: [Int: Int], from before: RepositoryInbox, to after: RepositoryInbox) {
         let keys = Dictionary(uniqueKeysWithValues: mapping.map { ("\(entryID):\($0.key)", "\(entryID):\($0.value)") })
-        expandedTaskIDs = Set(expandedTaskIDs.map { keys[$0] ?? $0 })
-        recentlyCompleted = Set(recentlyCompleted.map { keys[$0] ?? $0 })
+        let survivingIDs = Set(mapping.values)
+        let removed = before.tasks.filter { mapping[$0.id] == nil }
+        let inserted = after.tasks.filter { !survivingIDs.contains($0.id) }
+        let removedKeys = removed.map { "\(entryID):\($0.id)" }
+        let insertedKeys = inserted.map { "\(entryID):\($0.id)" }
+        expandedTaskIDs = Set(expandedTaskIDs.subtracting(removedKeys).map { keys[$0] ?? $0 }).subtracting(insertedKeys)
+        recentlyCompleted = Set(recentlyCompleted.subtracting(removedKeys).map { keys[$0] ?? $0 }).subtracting(insertedKeys)
+
+        // Inserting or moving identical tasks can change their occurrence numbers.
+        let destinations = Dictionary(uniqueKeysWithValues: after.tasks.map { ($0.id, $0) })
+        let movedStars = before.tasks.compactMap { task -> (String, String)? in
+            guard let destinationID = mapping[task.id], let destination = destinations[destinationID],
+                  task.starID != destination.starID else { return nil }
+            return (starKey(task, in: entryID), starKey(destination, in: entryID))
+        }
+        let replacedStarKeys = (removed + inserted).map { starKey($0, in: entryID) } + movedStars.map(\.0)
+        guard !replacedStarKeys.isEmpty else { return }
+        updateStars { stars in
+            let previous = stars
+            stars.subtract(replacedStarKeys)
+            for (from, to) in movedStars {
+                if previous.contains(from) { stars.insert(to) }
+                else { stars.remove(to) }
+            }
+        }
+    }
+
+    private func starKey(_ task: RepositoryInboxTask, in repositoryID: String) -> String {
+        "\(repositoryID):\(task.starID)"
+    }
+
+    private func readSavedStars() -> Set<String> {
+        Set(defaults.stringArray(forKey: Self.starsPreference) ?? [])
+    }
+
+    private func updateStars(_ change: (inout Set<String>) -> Void) {
+        let previous = demo ? demoStars : readSavedStars()
+        var stars = previous
+        change(&stars)
+        if demo {
+            if stars != demoStars { demoStars = stars }
+        } else {
+            if stars != previous { defaults.set(stars.sorted(), forKey: Self.starsPreference) }
+            if stars != savedStars { savedStars = stars }
+        }
     }
 
     private static func demoEntries(_ repositories: [RepositorySnapshot]) -> [Entry] {
-        let examples: [(String, String)] = [
-            ("agentbridge", "- [ ] Improve keyboard navigation. " + String(repeating: "Earlier checks and [reference notes](https://example.com/guide) provide context without changing the task. ", count: 16) + "\n- [ ] Add loading state\n"),
-            ("modelarchviz", "- [ ] Clarify empty graph state\n\nExplain why no graph is visible and help the user take the next step.\n\n- Keep the selected model visible.\n- Offer a clear way to reset filters.\n\n- [ ] Improve export preview\n"),
-            ("papertrail", "- [ ] Support multiline notes\n- [ ] Check timezone handling\n"),
-            ("repoman", "- [ ] Refine repository filtering\n- [x] Fix toolbar spacing\n")
+        let examples = [
+            "agentbridge": "- [ ] Improve keyboard navigation. " + String(repeating: "Earlier checks and [reference notes](https://example.com/guide) provide context without changing the task. ", count: 16) + "\n- [ ] Add loading state\n",
+            "modelarchviz": "- [ ] Clarify empty graph state\n\nExplain why no graph is visible and help the user take the next step.\n\n- Keep the selected model visible.\n- Offer a clear way to reset filters.\n\n- [ ] Improve export preview\n",
+            "papertrail": "- [ ] Support multiline notes\n- [ ] Check timezone handling\n",
+            "repoman": "- [ ] Refine repository filtering\n- [x] Fix toolbar spacing\n"
         ]
-        return examples.compactMap { name, source in
-            let url = repositories.first(where: { $0.name == name })?.url
-                ?? URL(fileURLWithPath: "/demo/\(name)")
-            guard let document = try? RepositoryInbox(repositoryURL: url, source: Data(("# Inbox\n\n## Todos\n\n" + source).utf8)) else { return nil }
-            return Entry(repositoryID: url.path, name: name, document: document, editable: true)
-        }
+        return repositories.map { repository in
+            let document = examples[repository.name].flatMap {
+                try? RepositoryInbox(repositoryURL: repository.url, source: Data(("# Inbox\n\n## Todos\n\n" + $0).utf8))
+            }
+            return Entry(repositoryID: repository.id, name: repository.name, document: document,
+                         editable: true, missing: document == nil)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }

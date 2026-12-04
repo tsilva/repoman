@@ -34,21 +34,23 @@ public enum RepositorySort: String, CaseIterable, Sendable {
     case stars = "Stars"
     case forks = "Forks"
 
-    case activeUsersSevenDays = "GA4 active users · 7 days"
-    case activeUsersRealtime = "GA4 active users · 30 minutes"
-
-    var trafficWindow: GA4TrafficWindow? {
-        switch self {
-        case .activeUsersSevenDays: return .sevenDays
-        case .activeUsersRealtime: return .realtime
-        default: return nil
+    public static func starredFirst(_ repositories: [RepositorySnapshot], starredIDs: Set<String>) -> [RepositorySnapshot] {
+        guard !starredIDs.isEmpty else { return repositories }
+        var starred: [RepositorySnapshot] = []
+        var unstarred: [RepositorySnapshot] = []
+        for repository in repositories {
+            if starredIDs.contains(repository.id) {
+                starred.append(repository)
+            } else {
+                unstarred.append(repository)
+            }
         }
+        return starred + unstarred
     }
 
     private func value(
         in repository: RepositorySnapshot,
-        githubCounts: (RepositorySnapshot) -> (stars: Int, forks: Int)?,
-        activeUsers: (RepositorySnapshot) -> Int?
+        githubCounts: (RepositorySnapshot) -> (stars: Int, forks: Int)?
     ) -> Double? {
         switch self {
         case .name: return nil
@@ -60,7 +62,6 @@ public enum RepositorySort: String, CaseIterable, Sendable {
         case .worktrees: return Double(repository.worktrees.count)
         case .stars: return githubCounts(repository).map { Double($0.stars) }
         case .forks: return githubCounts(repository).map { Double($0.forks) }
-        case .activeUsersSevenDays, .activeUsersRealtime: return activeUsers(repository).map(Double.init)
         }
     }
 
@@ -69,14 +70,13 @@ public enum RepositorySort: String, CaseIterable, Sendable {
         filter: RepositoryFilter = .all,
         search: String = "",
         ascending: Bool = true,
-        githubCounts: (RepositorySnapshot) -> (stars: Int, forks: Int)? = { _ in nil },
-        activeUsers: (RepositorySnapshot) -> Int? = { _ in nil }
+        githubCounts: (RepositorySnapshot) -> (stars: Int, forks: Int)? = { _ in nil }
     ) -> [RepositorySnapshot] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return repositories.filter {
             filter.matches($0) && (query.isEmpty || $0.name.localizedCaseInsensitiveContains(query))
         }.map { repository in
-            (repository: repository, value: value(in: repository, githubCounts: githubCounts, activeUsers: activeUsers))
+            (repository: repository, value: value(in: repository, githubCounts: githubCounts))
         }.sorted { left, right in
             if self != .name {
                 switch (left.value, right.value) {
