@@ -343,6 +343,53 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         XCTAssertFalse(finding.evidence.contains("fake/action"))
         XCTAssertFalse(finding.evidence.contains("checkout"))
     }
+    func testMutableActionsAcceptsKnownHubJobsAndMatchingLockedSteps() async throws {
+        try workflow("locked.yml", """
+        on: push
+        jobs:
+          scanner:
+            uses: tsilva/.github/.github/workflows/secret-scanning.yml@main
+          unknown:
+            uses: third-party/repo/.github/workflows/secret-scanning.yml@main
+          test:
+            steps:
+              - uses: actions/checkout@v7
+              - uses: actions/setup-node@v7
+              - uses: $/.github/actions/local-checks
+              - uses: tsilva/.github/.github/actions/setup-node-pnpm@main
+        """)
+        try workflow("unlocked.yml", "on: push\njobs:\n  test:\n    steps:\n      - uses: actions/checkout@v7")
+        let lockfile = """
+        version: 'v0.0.3'
+        workflows:
+            '.github/workflows/locked.yml':
+                - 'actions/checkout@v7'
+                - 'actions/setup-node@v7'
+        dependencies:
+            'actions/checkout@v7':
+                ref: 'v7'
+                commit: 'sha1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+                owner_id: 1
+                repo_id: 2
+            'actions/setup-node@v7':
+                ref: 'v7'
+                commit: 'sha1-too-short'
+                owner_id: 1
+                repo_id: 3
+        """
+        try write(".github/workflows/actions.lock", lockfile)
+        let findings = try await inspect("ci.mutableActions").findings()
+        let locked = try XCTUnwrap(findings.first { $0.subject == ".github/workflows/locked.yml" })
+        XCTAssertTrue(locked.evidence.contains("third-party/repo"))
+        XCTAssertTrue(locked.evidence.contains("actions/setup-node@v7"))
+        XCTAssertTrue(locked.evidence.contains("setup-node-pnpm@main"))
+        XCTAssertFalse(locked.evidence.contains("checkout"))
+        XCTAssertFalse(locked.evidence.contains("local-checks"))
+        XCTAssertFalse(locked.evidence.contains("tsilva/.github/.github/workflows/secret-scanning.yml@main"))
+        let unlocked = try XCTUnwrap(findings.first { $0.subject == ".github/workflows/unlocked.yml" })
+        XCTAssertTrue(unlocked.evidence.contains("actions/checkout@v7"))
+    }
+
     func testFailureSuppressionOnlyReportsExecutableValidation() async throws {
         try workflow("ci.yml", """
         on: push

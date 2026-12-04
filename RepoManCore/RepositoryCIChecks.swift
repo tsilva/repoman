@@ -104,6 +104,10 @@ enum RepositoryCIChecks {
                                     let result = PythonUnittestInspection.validate(context, path: sourcePath)
                                     scriptSources[sourcePath] = result
                                     return result
+                                }, sharedNodeChecks: {
+                                    guard ["javascript", "generic"].contains(component.ecosystem) else { return .missing }
+                                    let source = try? context.readText(".github/actions/node-pnpm-checks/action.yml")
+                                    return WorkflowCoverage.analyzeNodeChecksComposite(source, componentPath: component.path, kind: kind, ecosystem: component.ecosystem)
                                 }) {
                                 case .covered: covered = true
                                 case .unknown: unknown = true
@@ -168,7 +172,8 @@ enum WorkflowCoverage {
         return analyze(parsed)
     }
     static func analyze(_ parsed: [WorkflowInspection.Line], componentPath: String? = nil, kind: String? = nil, ecosystem: String? = nil,
-                        scriptValidation: ((String, Int, String) -> Result)? = nil) -> Result {
+                        scriptValidation: ((String, Int, String) -> Result)? = nil,
+                        sharedNodeChecks: (() -> Result)? = nil) -> Result {
         let lines = parsed.map { Line(indent: $0.indent, text: $0.text) }
         guard let onIndex = lines.firstIndex(where: { $0.indent == 0 && key($0.text) == "on" }),
               let jobsIndex = lines.firstIndex(where: { $0.indent == 0 && key($0.text) == "jobs" }) else { return .unknown }
@@ -251,7 +256,11 @@ enum WorkflowCoverage {
             if state == .missing { continue }
             let body = block(jobs, at: job)
             guard let fieldIndent = body.first?.indent else { uncertain = true; continue }
-            if body.contains(where: { $0.indent == fieldIndent && key($0.text) == "uses" }) { uncertain = true }
+            if let uses = body.first(where: { $0.indent == fieldIndent && key($0.text) == "uses" }) {
+                if state == .covered, InspectionConfig.scalar(value(uses.text)) == SharedWorkflowPolicy.nodeCI,
+                   sharedNodeChecks?() == .covered { return .covered }
+                uncertain = true
+            }
             for steps in body.indices where body[steps].indent == fieldIndent && key(body[steps].text) == "steps" {
                 let stepLines = block(body, at: steps)
                 guard let stepIndent = stepLines.first?.indent else { uncertain = true; continue }
@@ -304,6 +313,18 @@ enum WorkflowCoverage {
         }
         return uncertain ? .unknown : .missing
     }
+    static func analyzeNodeChecksComposite(_ source: String?, componentPath: String, kind: String, ecosystem: String) -> Result {
+        guard let source else { return .unknown }
+        let lines = source.components(separatedBy: .newlines)
+        guard let runs = lines.firstIndex(of: "runs:") else { return .unknown }
+        let body = lines.dropFirst(runs + 1).prefix { $0.isEmpty || $0.first?.isWhitespace == true }
+        guard body.contains("  using: composite"), let steps = body.firstIndex(of: "  steps:") else { return .unknown }
+        let block = body.suffix(from: body.index(after: steps)).prefix { $0.isEmpty || $0.hasPrefix("    ") }
+        let workflow = "on: push\njobs:\n  checks:\n    steps:\n" + block.map { "  " + $0 }.joined(separator: "\n")
+        guard let parsed = try? WorkflowInspection.lines(workflow) else { return .unknown }
+        return analyze(parsed, componentPath: componentPath, kind: kind, ecosystem: ecosystem)
+    }
+
     private static func block(_ lines: [Line], at index: Int) -> [Line] {
         Array(lines.dropFirst(index + 1).prefix { $0.indent > lines[index].indent })
     }

@@ -57,6 +57,38 @@ final class RepositoryCIChecksTests: XCTestCase {
         }
     }
 
+    func testSharedNodeWorkflowOnlyCountsRecognizableCallerChecks() throws {
+        let composite = """
+        name: Repository checks
+        runs:
+          using: composite
+          steps:
+            - run: pnpm lint
+              shell: bash
+            - run: pnpm test
+              shell: bash
+        """
+        let caller = """
+        on: [push, pull_request]
+        jobs:
+          checks:
+            uses: tsilva/.github/.github/workflows/node-pnpm-ci.yml@main
+        """
+        func analyze(_ source: String, kind: String = "test", component: String = ".", action: String? = composite) throws -> WorkflowCoverage.Result {
+            WorkflowCoverage.analyze(try WorkflowInspection.lines(source), componentPath: component, kind: kind, ecosystem: "javascript", sharedNodeChecks: {
+                WorkflowCoverage.analyzeNodeChecksComposite(action, componentPath: component, kind: kind, ecosystem: "javascript")
+            })
+        }
+        XCTAssertEqual(try analyze(caller), .covered)
+        XCTAssertEqual(try analyze(caller, kind: "lint"), .covered)
+        XCTAssertEqual(try analyze(caller, kind: "typecheck"), .unknown)
+        XCTAssertEqual(try analyze(caller, component: "web"), .unknown)
+        XCTAssertEqual(try analyze(caller, action: nil), .unknown)
+        let disabled = caller.replacingOccurrences(of: "    uses:", with: "    if: false\n    uses:")
+        XCTAssertEqual(try analyze(disabled), .missing)
+        XCTAssertEqual(try analyze(caller.replacingOccurrences(of: "tsilva/.github", with: "third-party/repo")), .unknown)
+    }
+
     func testTriggerVariantsAndManualOnlyWorkflows() {
         for trigger in ["push", "[push, pull_request]", "\n  pull_request:", "\n  push:\n    paths: ['src/**']"] {
             XCTAssertEqual(WorkflowCoverage.analyze("on: \(trigger)\njobs:\n  tests:\n    steps:\n      - run: npm test"), .covered, trigger)
