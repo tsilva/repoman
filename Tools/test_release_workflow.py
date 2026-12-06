@@ -61,12 +61,6 @@ if name == 'gh':
         sys.exit(17)
     if args[:2] == ['repo', 'view']:
         print('tsilva/repoman')
-    elif args[:2] == ['release', 'download']:
-        output = pathlib.Path(args[args.index('--dir') + 1]); output.mkdir()
-        for source in pathlib.Path('dist').iterdir():
-            shutil.copy2(source, output / source.name)
-        if os.environ.get('STUB_CORRUPT_DOWNLOAD'):
-            next(output.glob('*.dmg')).write_bytes(b'corrupt download')
     elif args[:2] == ['release', 'view']:
         if args[-1] == '.name':
             print('RepoMan ' + os.environ['RELEASE_TAG'])
@@ -75,8 +69,6 @@ if name == 'gh':
     elif args and args[0] == 'api':
         if any('/releases' in x for x in args):
             print(os.environ.get('STUB_RELEASES', ''))
-        elif '.object.type' in args:
-            print(os.environ.get('STUB_TAG_TYPE', 'commit'))
         else:
             print(os.environ['RELEASE_SHA'])
     sys.exit(0)
@@ -303,7 +295,7 @@ sys.exit(91)  # Never allow a real native build or disk-image operation.
     def test_changed_published_notes_fail_verification(self):
         self.candidate()
         self.env['STUB_PUBLISHED_NOTES'] = 'Unexpected generated text.'
-        self.assertNotEqual(self.run_step('Verify published source and fresh downloads').returncode, 0)
+        self.assertNotEqual(self.run_step('Verify the reviewed release title and notes').returncode, 0)
 
     def test_corrupt_candidate_fails_publication_gate(self):
         self.candidate().write_bytes(b'corrupt')
@@ -319,16 +311,26 @@ sys.exit(91)  # Never allow a real native build or disk-image operation.
         self.env['STUB_GH_ERROR'] = '1'
         self.assertNotEqual(self.run_step('Verify candidate before publication').returncode, 0)
 
-    def test_fresh_downloads_and_annotated_tag_verify(self):
+    def test_reviewed_release_metadata_passes_verification(self):
         self.candidate()
-        self.env['STUB_TAG_TYPE'] = 'tag'
-        result = self.run_step('Verify published source and fresh downloads')
+        result = self.run_step('Verify the reviewed release title and notes')
         self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_corrupt_public_download_fails_verification(self):
-        self.candidate()
-        self.env['STUB_CORRUPT_DOWNLOAD'] = '1'
-        self.assertNotEqual(self.run_step('Verify published source and fresh downloads').returncode, 0)
+    def test_published_asset_verification_uses_the_validated_candidate(self):
+        lines = (ROOT / '.github/workflows/release.yml').read_text().splitlines()
+        publish = lines.index('      - name: Publish GitHub Release')
+        verify = lines.index('      - name: Verify the published tag and DMG')
+        self.assertLess(publish, verify)
+        self.assertRegex(
+            lines[verify + 1],
+            r'^        uses: tsilva/\.github/\.github/actions/publish-github-package-release/verify-assets@[0-9a-f]{40}$',
+        )
+        self.assertEqual(lines[verify + 2:verify + 6], [
+            '        with:',
+            '          tag: ${{ github.ref_name }}',
+            '          commit: ${{ needs.build.outputs.sha }}',
+            '          asset: RepoMan-${{ github.ref_name }}-macOS-arm64-adhoc.dmg',
+        ])
 
 
 if __name__ == '__main__':
