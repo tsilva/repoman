@@ -148,21 +148,16 @@ jobs:
             --verify-tag --title "RepoMan $RELEASE_TAG" \
             --notes-file dist/release-notes.md
 
-      - name: Verify published source and fresh downloads
+      - name: Verify the reviewed release title and notes
         shell: bash
         run: |
           set -euo pipefail
-          tag_type="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.type')"
-          tag_sha="$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')"
-          if [[ "$tag_type" == tag ]]; then
-            tag_sha="$(gh api "repos/$GH_REPO/git/tags/$tag_sha" --jq '.object.sha')"
-          fi
-          [[ "$tag_sha" == "$RELEASE_SHA" ]] || exit 1
           [[ "$(gh release view "$RELEASE_TAG" --json name --jq '.name')" == "RepoMan $RELEASE_TAG" ]] || exit 1
           [[ "$(gh release view "$RELEASE_TAG" --json body --jq '.body')" == "$(cat dist/release-notes.md)" ]] || exit 1
-          filename="RepoMan-$RELEASE_TAG-macOS-arm64-adhoc.dmg"
-          gh release download "$RELEASE_TAG" --dir published \
-            --pattern "$filename" --pattern "$filename.sha256"
-          cmp "dist/$filename.sha256" "published/$filename.sha256"
-          cd published
-          sha256sum --check "$filename.sha256"
+
+      - name: Verify the published tag and DMG
+        uses: tsilva/.github/.github/actions/publish-github-package-release/verify-assets@12835a045cc6dbaecb928e9d318f076fdc236a20
+        with:
+          tag: ${{ github.ref_name }}
+          commit: ${{ needs.build.outputs.sha }}
+          asset: RepoMan-${{ github.ref_name }}-macOS-arm64-adhoc.dmg
