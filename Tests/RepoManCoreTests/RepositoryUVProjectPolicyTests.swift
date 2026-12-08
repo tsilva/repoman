@@ -42,17 +42,17 @@ final class RepositoryUVProjectPolicyTests: XCTestCase {
     }
     func testSettingsAgePrecedenceRemainsIndependentOfProjectConstraints() async throws {
         try write("pyproject.toml", project() + "exclude-newer='7 days'\n")
-        try write("uv.toml", "exclude-newer='1 day'\n")
+        try write("uv.toml", "exclude-newer='23 hours'\n")
         let report = try await inspect()
         XCTAssertEqual(report.status(for: "dependencies.safeguards"), .findings)
-        XCTAssertTrue(report.findings().first?.evidence.contains("seven days") == true)
+        XCTAssertTrue(report.findings().first?.evidence.contains("24 hours") == true)
         XCTAssertFalse(report.findings().first?.evidence.contains("do not exclude") == true)
     }
     func testWorkspaceMembersUseRootMetadataAndIgnoreMemberSettings() async throws {
         try write("pyproject.toml", project() + "[tool.uv.workspace]\nmembers=['packages/*']\n")
         try write("uv.toml", "exclude-newer='7 days'\n")
         try write("packages/member/pyproject.toml", project("member", constraints: false))
-        try write("packages/member/uv.toml", "exclude-newer='1 day'\n")
+        try write("packages/member/uv.toml", "exclude-newer='23 hours'\n")
         let report = try await inspect()
         XCTAssertEqual(report.status(for: "dependencies.safeguards"), .passed)
     }

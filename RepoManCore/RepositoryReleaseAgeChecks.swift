@@ -40,6 +40,10 @@ final class DependencyComparisonCapture: @unchecked Sendable {
 
 enum RepositoryReleaseAgeChecks {
     static let id = "dependencies.releaseAge"
+    static let minimumAgeDays = 1
+    static let minimumAgeHours = minimumAgeDays * 24
+    static let minimumAgeMinutes = minimumAgeHours * 60
+    static let minimumAgeSeconds = minimumAgeMinutes * 60
     typealias Request = @Sendable (URL, TimeInterval) async throws -> Data
     static func checks(base: String? = nil, at: Date? = nil,
                        request: @escaping Request = { try await PublicRegistryRequest.read($0, timeout: $1, maximumBytes: GoPublicModuleEvidence.allowed($0) ? 2_097_152 : 67_108_864) },
@@ -74,7 +78,7 @@ enum RepositoryReleaseAgeChecks {
             }
             func evidence() {
                 record(.init(baseCommit: base, candidateHead: candidateHead, includesWorkingTree: true, checkedAt: RegistryReleaseEvidence.timestamp(checkedAt),
-                             minimumAgeDays: 7, inputs: inputs.values.sorted { ($0.side, $0.path) < ($1.side, $1.path) },
+                             minimumAgeDays: minimumAgeDays, inputs: inputs.values.sorted { ($0.side, $0.path) < ($1.side, $1.path) },
                              introduced: versions.sorted { $0.identity < $1.identity }, incompleteReasons: reasons.sorted()))
             }
             func finish() -> RepositoryCheckResult {
@@ -194,7 +198,7 @@ enum RepositoryReleaseAgeChecks {
                 }
                 var exception: String?
                 if verdict.ageEligible == false {
-                    let finding = CheckSupport.finding(context, id, key + "#age", "Introduced dependency is younger than seven days",
+                    let finding = CheckSupport.finding(context, id, key + "#age", "Introduced dependency is younger than 24 hours",
                         key + " was published at " + iso(verdict.publishedAt!) + "; eligible at " + iso(verdict.eligibleAt!) + ". Compared with " + base + " at " + iso(checkedAt) + ".", .setup, "clock.badge.exclamationmark", severity: .blocked)
                     let kept = validExceptions ? context.applyingExceptions([finding], policy: policy) : [finding]
                     if kept.isEmpty { exception = exceptionMap[finding.subject] } else { findings += kept }
