@@ -37,7 +37,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
     }
     func testYoungReleaseCreatesExactVersionBlockedFinding() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["child":"1.0.0"]))
-        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-09T00:00:00Z"),capture=DependencyComparisonCapture()
+        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-10T00:00:00Z"),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{_,_ in bytes})
         XCTAssertEqual(report.status(for:RepositoryReleaseAgeChecks.id),.findings)
         XCTAssertEqual(report.findings().map(\.subject),["npm:child@1.0.0#age"])
@@ -45,7 +45,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
     }
     func testKnownYoungFindingSurvivesAnotherMissingRegistryResponse() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["a":"1.0.0","b":"1.0.0"]))
-        let bytes=try npm("a",versions:["1.0.0"],date:"2026-10-09T00:00:00Z"),capture=DependencyComparisonCapture()
+        let bytes=try npm("a",versions:["1.0.0"],date:"2026-10-10T00:00:00Z"),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{url,_ in
             if url.lastPathComponent=="a" {return bytes};throw InspectionError.blocked("CANARY registry error")
         })
@@ -55,11 +55,11 @@ final class RepositoryReleaseAgeTests: XCTestCase {
     func testExactApprovedAgeExceptionDoesNotBypassDeprecatedRisk() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["child":"1.0.0"]))
         try write(".repoman.json",#"{"version":1,"exceptions":{"dependencies.releaseAge":{"npm:child@1.0.0#age":"Explicit exact-version fixture approval"}}}"#)
-        let young=try npm("child",versions:["1.0.0"],date:"2026-10-09T00:00:00Z"),capture=DependencyComparisonCapture()
+        let young=try npm("child",versions:["1.0.0"],date:"2026-10-10T00:00:00Z"),capture=DependencyComparisonCapture()
         let allowed=try await inspect(base,capture:capture,request:{_,_ in young})
         XCTAssertEqual(allowed.status(for:RepositoryReleaseAgeChecks.id),.passed);XCTAssertEqual(capture.value?.introduced.first?.status,"excepted")
         XCTAssertNotNil(capture.value?.introduced.first?.exceptionReason)
-        let deprecated=try npm("child",versions:["1.0.0"],date:"2026-10-09T00:00:00Z",deprecated:true)
+        let deprecated=try npm("child",versions:["1.0.0"],date:"2026-10-10T00:00:00Z",deprecated:true)
         let blocked=try await inspect(base,capture:capture,request:{_,_ in deprecated})
         XCTAssertEqual(blocked.findings().map(\.subject),["npm:child@1.0.0#deprecated"])
     }
@@ -68,7 +68,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
         try write("pyproject.toml","[project]\nname='fixture'\nversion='1.0.0'\n")
         try write("uv.lock","version=1\n[[package]]\nname='fixture'\nversion='1.0.0'\nsource={virtual='.'}\n[[package]]\nname='Some_Package'\nversion='1.0.0'\nsource={registry='https://pypi.org/simple'}\n")
         try write(".repoman.json",#"{"exceptions":{"dependencies.releaseAge":{"pypi:some-package@1.0.0#age":"Explicit fixture approval"}}}"#)
-        let bytes=try JSONSerialization.data(withJSONObject:["info":["name":"Some_Package","version":"1.0.0"],"urls":[["upload_time_iso_8601":"2026-10-09T00:00:00Z","yanked":true]]])
+        let bytes=try JSONSerialization.data(withJSONObject:["info":["name":"Some_Package","version":"1.0.0"],"urls":[["upload_time_iso_8601":"2026-10-10T00:00:00Z","yanked":true]]])
         let requests=AgeRequests(),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{url,_ in requests.append(url);return bytes})
         XCTAssertEqual(report.findings().map(\.subject),["pypi:some-package@1.0.0#yanked"])
@@ -78,7 +78,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
     func testWildcardAndRiskExceptionsCannotSuppressKnownViolations() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["child":"1.0.0"]))
         try write(".repoman.json",#"{"exceptions":{"dependencies.releaseAge":{"npm:*#age":"Not exact","npm:child@1.0.0#deprecated":"Not an age exception"}}}"#)
-        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-09T00:00:00Z",deprecated:true),capture=DependencyComparisonCapture()
+        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-10T00:00:00Z",deprecated:true),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{_,_ in bytes})
         XCTAssertEqual(report.status(for:RepositoryReleaseAgeChecks.id),.incomplete)
         XCTAssertEqual(Set(report.findings().map(\.subject)),["npm:child@1.0.0#age","npm:child@1.0.0#deprecated"])
@@ -197,13 +197,13 @@ final class RepositoryReleaseAgeTests: XCTestCase {
         try manifest();try write("package-lock.json",lock(["child":"1.0.0"]));let base=try commit()
         try write("package-lock.json",lock(["child":"2.0.0"]));let candidate=try commit()
         _=try GitRunner.run(["replace",base,candidate],at:root)
-        let bytes=try npm("child",versions:["2.0.0"],date:"2026-10-09T00:00:00Z"),capture=DependencyComparisonCapture()
+        let bytes=try npm("child",versions:["2.0.0"],date:"2026-10-10T00:00:00Z"),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{_,_ in bytes})
         XCTAssertEqual(report.findings().map(\.subject),["npm:child@2.0.0#age"])
     }
     func testComparisonJSONPreservesTheExplicitBaseAndPreciseClock() async throws {
         let base=try GitRunner.text(["rev-parse","HEAD"],at:root);try manifest();try write("package-lock.json",lock(["child":"1.0.0"]))
-        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-03T12:00:00.123456Z"),capture=DependencyComparisonCapture()
+        let bytes=try npm("child",versions:["1.0.0"],date:"2026-10-09T12:00:00.123456Z"),capture=DependencyComparisonCapture()
         let report=try await inspect(base,capture:capture,request:{_,_ in bytes})
         let adapter=RepositoryCheckReport(report,head:base,checkerVersion:"fixture",dependencyComparison:capture.value)
         XCTAssertEqual(adapter.exitCode,1)
@@ -211,7 +211,7 @@ final class RepositoryReleaseAgeTests: XCTestCase {
         let evidence=try XCTUnwrap(json["dependencyComparison"] as? [String:Any])
         XCTAssertEqual(evidence["baseCommit"] as? String,base)
         let versions=try XCTUnwrap(evidence["introduced"] as? [[String:Any]])
-        XCTAssertEqual(versions.first?["publishedAt"] as? String,"2026-10-03T12:00:00.123456Z")
+        XCTAssertEqual(versions.first?["publishedAt"] as? String,"2026-10-09T12:00:00.123456Z")
         XCTAssertEqual(versions.first?["eligibleAt"] as? String,"2026-10-10T12:00:00.123456Z")
         XCTAssertTrue(adapter.text.contains(base))
     }

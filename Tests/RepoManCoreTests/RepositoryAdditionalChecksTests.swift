@@ -108,10 +108,10 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
     func testIndependentNestedNPMProjectDoesNotInheritRootPNPMManager() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
         try write("pnpm-lock.yaml", "lockfileVersion: '9.0'")
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true\nignore-scripts=true")
         try write("web/package.json", #"{"name":"web"}"#)
         try write("web/package-lock.json", "{}")
-        try write("web/.npmrc", "min-release-age=7\nignore-scripts=true")
+        try write("web/.npmrc", "min-release-age=1\nignore-scripts=true")
         try git(["add", "."])
         let safeguards = try await inspect("dependencies.safeguards")
         XCTAssertEqual(safeguards.findings().map(\.subject), ["package.json"])
@@ -122,8 +122,8 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
 
     func testIndependentNestedNPMProjectStillReportsMissingSafeguards() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
-        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true")
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 1440\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true\nignore-scripts=true")
         try write("web/package.json", #"{"name":"web"}"#)
         try write("web/package-lock.json", "{}")
         try git(["add", "."])
@@ -135,8 +135,8 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
     func testDeclaredWorkspaceInheritsManagerButIndependentLockDoesNot() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
         try write("pnpm-lock.yaml", "lockfileVersion: '9.0'")
-        try write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - '!packages/standalone'\nminimumReleaseAge: 10080\nblockExoticSubdeps: true")
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("pnpm-workspace.yaml", "packages:\n  - packages/*\n  - '!packages/standalone'\nminimumReleaseAge: 1440\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true\nignore-scripts=true")
         try write("packages/client/package.json", #"{"name":"client"}"#)
         try git(["add", "."])
         let workspace = try await inspect("dependencies.safeguards")
@@ -153,8 +153,8 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
 
     func testNestedModuleManifestWithoutInstallEvidenceKeepsRootManager() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
-        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true")
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\nignore-scripts=true")
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 1440\nblockExoticSubdeps: true")
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true\nignore-scripts=true")
         try write("test/fixtures/backend/package.json", #"{"name":"fixture","type":"module"}"#)
         try git(["add", "."])
         let report = try await inspect("dependencies.safeguards")
@@ -163,7 +163,7 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
     }
 
     func testUVTomlSupersedesProjectSettingsAndAcceptsOlderCutoff() async throws {
-        try write("pyproject.toml", "[tool.uv]\nexclude-newer = '1 day'\nconstraint-dependencies = ['mistralai!=2.4.6', 'guardrails-ai!=0.10.1']")
+        try write("pyproject.toml", "[tool.uv]\nexclude-newer = '23 hours'\nconstraint-dependencies = ['mistralai!=2.4.6', 'guardrails-ai!=0.10.1']")
         try write("uv.toml", """
         exclude-newer = "7 days"
         """)
@@ -172,33 +172,33 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         try write("uv.toml", "exclude-newer = '2000-01-01T00:00:00Z'")
         let observed4 = try await inspect("dependencies.safeguards").findings().isEmpty
         XCTAssertTrue(observed4)
-        try write("uv.toml", "exclude-newer = '1 day'")
+        try write("uv.toml", "exclude-newer = '23 hours'")
         let report = try await inspect("dependencies.safeguards")
-        XCTAssertTrue(report.findings().first?.evidence.contains("seven days") == true)
+        XCTAssertTrue(report.findings().first?.evidence.contains("24 hours") == true)
     }
     func testPNPMRequiresWorkspaceAndVersionTenCompatibilitySettings() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true")
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true")
         let observed5 = try await inspect("dependencies.safeguards").findings().isEmpty
         XCTAssertFalse(observed5)
-        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true\nonlyBuiltDependencies:\n  - esbuild")
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 1440\nblockExoticSubdeps: true\nonlyBuiltDependencies:\n  - esbuild")
         let observed6 = try await inspect("dependencies.safeguards").findings().isEmpty
         XCTAssertTrue(observed6)
     }
     func testNPMSafeguardsMeasureReleaseAgeInDays() async throws {
         try write("package.json", #"{"packageManager":"npm@11.20.0"}"#)
-        for age in ["7", "7.5", "10080"] {
+        for age in ["1", "1.5", "10080"] {
             try write(".npmrc", "min-release-age=\(age)\nignore-scripts=true\n")
             let report = try await inspect("dependencies.safeguards")
             XCTAssertTrue(report.findings().isEmpty, "npm age \(age) is measured in days")
             XCTAssertTrue(report.unavailableChecks.isEmpty)
         }
-        for age in ["6", "6.5", "-1", "invalid"] {
+        for age in ["0", "0.5", "-1", "invalid"] {
             try write(".npmrc", "min-release-age=\(age)\nignore-scripts=true\n")
             let report = try await inspect("dependencies.safeguards")
-            XCTAssertTrue(report.findings().first?.evidence.contains("7 days") == true)
+            XCTAssertTrue(report.findings().first?.evidence.contains("1 day") == true)
         }
-        try write(".npmrc", "min-release-age=7\nignore-scripts=false\n")
+        try write(".npmrc", "min-release-age=1\nignore-scripts=false\n")
         let scripts = try await inspect("dependencies.safeguards")
         XCTAssertTrue(scripts.findings().first?.evidence.contains("lifecycle scripts") == true)
     }
@@ -207,21 +207,21 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         try write(".npmrc", "minimum-release-age=7\nblock-exotic-subdeps=true\n")
         try write("pnpm-workspace.yaml", "minimumReleaseAge: 7\nblockExoticSubdeps: true\n")
         let report = try await inspect("dependencies.safeguards")
-        XCTAssertTrue(report.findings().first?.evidence.contains("10080 minutes") == true)
-        try write(".npmrc", "minimum-release-age=10080\nblock-exotic-subdeps=true\n")
-        try write("pnpm-workspace.yaml", "minimumReleaseAge: 10080\nblockExoticSubdeps: true\n")
+        XCTAssertTrue(report.findings().first?.evidence.contains("1440 minutes") == true)
+        try write(".npmrc", "minimum-release-age=1440\nblock-exotic-subdeps=true\n")
+        try write("pnpm-workspace.yaml", "minimumReleaseAge: 1440\nblockExoticSubdeps: true\n")
         let healthy = try await inspect("dependencies.safeguards")
         XCTAssertTrue(healthy.findings().isEmpty)
     }
     func testCIReleaseAgeOverridesUseEachManagersUnits() async throws {
         try write("package.json", #"{"packageManager":"npm@11.20.0"}"#)
-        try write(".npmrc", "min-release-age=7\nignore-scripts=true\n")
-        for command in ["npm ci --min-release-age=7", "npm install --min-release-age 7.5", "npm ci --min-release-age='7' && pnpm install --minimum-release-age=10080"] {
+        try write(".npmrc", "min-release-age=1\nignore-scripts=true\n")
+        for command in ["npm ci --min-release-age=1", "npm install --min-release-age 1.5", "npm ci --min-release-age='1' && pnpm install --minimum-release-age=1440"] {
             try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: \(command)\n")
             let healthy = try await inspect("dependencies.safeguards")
             XCTAssertTrue(healthy.findings().isEmpty, command)
         }
-        for (command, units) in [("npm ci --min-release-age=6.5", "7 days"), ("npm install --min-release-age=-1", "7 days"), ("npm ci --min-release-age=7 && pnpm install --minimum-release-age=7", "10080 minutes")] {
+        for (command, units) in [("npm ci --min-release-age=0.5", "1 day"), ("npm install --min-release-age=-1", "1 day"), ("npm ci --min-release-age=1 && pnpm install --minimum-release-age=7", "1440 minutes")] {
             try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: \(command)\n")
             let report = try await inspect("dependencies.safeguards")
             let evidence = report.findings().first?.evidence ?? ""
@@ -243,28 +243,28 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
         try write(".npmrc", "min-release-age=10080\nignore-scripts=true\n")
         let missing = try await inspect("dependencies.safeguards")
         XCTAssertTrue(missing.unavailableChecks.isEmpty)
-        XCTAssertTrue(missing.findings().first?.evidence.contains("604800 seconds") == true)
+        XCTAssertTrue(missing.findings().first?.evidence.contains("86400 seconds") == true)
         try write("bunfig.toml", "[install]\nminimumReleaseAge = 10080\nignoreScripts = true\n")
         let tooYoung = try await inspect("dependencies.safeguards")
         XCTAssertEqual(tooYoung.findings().count, 1)
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604_800 # seven days\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86_400 # 24 hours\n")
         let healthy = try await inspect("dependencies.safeguards")
         XCTAssertTrue(healthy.findings().isEmpty)
         XCTAssertTrue(healthy.unavailableChecks.isEmpty)
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604800\nignoreScripts = false\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86400\nignoreScripts = false\n")
         let enabled = try await inspect("dependencies.safeguards")
         XCTAssertTrue(enabled.findings().first?.evidence.contains("lifecycle scripts") == true)
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604800\nignoreScripts = true\nminimumReleaseAgeExcludes = ['typescript']\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86400\nignoreScripts = true\nminimumReleaseAgeExcludes = ['typescript']\n")
         let exclusions = try await inspect("dependencies.safeguards")
         XCTAssertTrue(exclusions.findings().first?.evidence.contains("minimumReleaseAgeExcludes") == true)
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604800\nignoreScripts = true\nminimumReleaseAgeExcludes = [\n]\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86400\nignoreScripts = true\nminimumReleaseAgeExcludes = [\n]\n")
         let emptyExclusions = try await inspect("dependencies.safeguards")
         XCTAssertTrue(emptyExclusions.findings().isEmpty)
     }
     func testBunWorkspaceSafeguardsDoNotLeakIntoIndependentProjects() async throws {
         try write("package.json", #"{"packageManager":"bun@1.3.14","workspaces":["packages/*"]}"#)
         try write("bun.lock", "{}")
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604800\nignoreScripts = true\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86400\nignoreScripts = true\n")
         try write("packages/client/package.json", #"{"name":"client"}"#)
         try write("standalone/package.json", #"{"packageManager":"bun@1.3.14"}"#)
         try git(["add", "."])
@@ -278,18 +278,18 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
     }
     func testBunCIOverridesAreCheckedInSeconds() async throws {
         try write("package.json", #"{"packageManager":"bun@1.3.14"}"#)
-        try write("bunfig.toml", "[install]\nminimumReleaseAge = 604800\nignoreScripts = true\n")
-        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: bun install --minimum-release-age=10080\n")
+        try write("bunfig.toml", "[install]\nminimumReleaseAge = 86400\nignoreScripts = true\n")
+        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: bun install --minimum-release-age=1440\n")
         let unsafe = try await inspect("dependencies.safeguards")
         XCTAssertTrue(unsafe.findings().first?.evidence.contains("Bun dependency age") == true)
-        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: bun ci --minimum-release-age 604800 --ignore-scripts\n")
+        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: bun ci --minimum-release-age 86400 --ignore-scripts\n")
         let safe = try await inspect("dependencies.safeguards")
         XCTAssertTrue(safe.findings().isEmpty)
         XCTAssertTrue(safe.unavailableChecks.isEmpty)
     }
     func testMalformedBunConfigurationStaysUnknown() async throws {
         try write("package.json", #"{"packageManager":"bun@1.3.14"}"#)
-        for value in ["[", "_604800", "604__800", "'604800'"] {
+        for value in ["[", "_86400", "86__400", "'86400'"] {
             try write("bunfig.toml", "[install]\nminimumReleaseAge = \(value)\n")
             let report = try await inspect("dependencies.safeguards")
             XCTAssertTrue(report.findings().isEmpty)
@@ -758,13 +758,13 @@ final class RepositoryAdditionalChecksTests: XCTestCase {
     }
     func testCIOverrideWeakensOtherwiseValidRepositoryPolicy() async throws {
         try write("pyproject.toml", "[tool.uv]\nexclude-newer = '7 days'\nconstraint-dependencies = ['mistralai!=2.4.6','guardrails-ai!=0.10.1']")
-        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: uv sync --exclude-newer '1 day'")
+        try workflow("ci.yml", "on: push\njobs:\n  test:\n    steps:\n      - run: uv sync --exclude-newer '23 hours'")
         let report = try await inspect("dependencies.safeguards")
         XCTAssertTrue(report.findings().first?.evidence.contains("overrides the uv") == true)
     }
     func testEmptyExclusionsAndDefaultRegistryAreNotCustomSources() async throws {
         try write("package.json", #"{"packageManager":"pnpm@10.33.0"}"#)
-        try write("pnpm-workspace.yaml", "minimumReleaseAgeExclude: []\nminimumReleaseAge: 10080\nblockExoticSubdeps: true")
+        try write("pnpm-workspace.yaml", "minimumReleaseAgeExclude: []\nminimumReleaseAge: 1440\nblockExoticSubdeps: true")
         try write(".npmrc", "registry=https://registry.npmjs.org/ # standard registry")
         let report = try await inspect("dependencies.sources")
         XCTAssertTrue(report.findings().isEmpty)
