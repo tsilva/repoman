@@ -5,11 +5,18 @@ enum RepositoryWorkflowChecks {
         [
             CheckSupport.check("ci.mutableActions", "Actions references are mutable", .ci, "lock.shield", inspect: { context, _ in
                 var findings: [RepositoryFinding] = []
-                for (path, source) in try CheckSupport.applicableWorkflows(context) {
+                let lockfile = (try? context.readText(".github/workflows/actions.lock")).map(WorkflowActionLock.init)
+                for (path, _) in try CheckSupport.applicableWorkflows(context) {
                     let references = try context.workflowReferences(path)
+                    let steps = Set(try context.workflowSteps(path).compactMap(\.uses))
                     let mutable = references.filter { reference in
-                        if reference.hasPrefix("./") { return false }
+                        if reference.hasPrefix("./") || reference.hasPrefix("$/") { return false }
                         if reference.hasPrefix("docker://") { return !CheckSupport.matches(reference, #"@sha256:[0-9a-fA-F]{64}$"#) }
+                        if steps.contains(reference) {
+                            if lockfile?.pins(reference, in: path) == true { return false }
+                        } else if SharedWorkflowPolicy.protectedMainReferences.contains(reference) {
+                            return false
+                        }
                         return !CheckSupport.matches(reference, #"@[0-9a-fA-F]{40}$"#)
                     }
                     if !mutable.isEmpty { findings.append(CheckSupport.finding(context, "ci.mutableActions", path, "Actions references are mutable",
@@ -39,6 +46,76 @@ enum RepositoryWorkflowChecks {
                     return .findings(findings)
                 })
         ]
+    }
+}
+
+enum SharedWorkflowPolicy {
+    static let nodeCI = "tsilva/.github/.github/workflows/node-pnpm-ci.yml@main"
+
+    // These are the entry points documented in the hub's caller guide. Full
+    // SHA requirements still apply to step actions and other reusable workflows.
+    static let protectedMainReferences = Set([nodeCI] + [
+        "secret-scanning", "dependency-review", "lighthouse-ci",
+        "production-runtime-sync", "production-ga4-runtime-sync", "production-vercel-prebuilt",
+        "production-sentry-prebuilt", "production-sentry-trusted-prebuilt", "production-sentry-static-prebuilt"
+    ].map { "tsilva/.github/.github/workflows/\($0).yml@main" })
+}
+
+/// Reads the generated lockfile structure used by GitHub. A malformed or
+/// unsupported entry leaves the corresponding reference subject to pin checks.
+private struct WorkflowActionLock {
+    private let workflows: [String: Set<String>]
+    private let pinned: Set<String>
+
+    init(_ source: String) {
+        let lines = source.components(separatedBy: .newlines).compactMap { raw -> WorkflowInspection.Line? in
+            let text = InspectionConfig.withoutComment(raw)
+            guard !text.isEmpty else { return nil }
+            return WorkflowInspection.Line(indent: raw.prefix { $0 == " " }.count, text: text)
+        }
+        guard lines.contains(where: { $0.indent == 0 && $0.field == "version" && InspectionConfig.scalar($0.value) == "v0.0.3" }) else {
+            workflows = [:]
+            pinned = []
+            return
+        }
+        workflows = Self.section("workflows", in: lines).mapValues { body in
+            Set(body.compactMap { line in
+                guard line.text.hasPrefix("- ") else { return nil }
+                return InspectionConfig.scalar(String(line.text.dropFirst(2)))
+            })
+        }
+        pinned = Set(Self.section("dependencies", in: lines).compactMap { reference, body in
+            var fields: [String: String] = [:]
+            for line in body {
+                guard fields[line.field] == nil, let value = InspectionConfig.scalar(line.value) else { return nil }
+                fields[line.field] = value
+            }
+            guard let ref = reference.split(separator: "@").last, fields["ref"] == String(ref),
+                  let commit = fields["commit"], CheckSupport.matches(commit, #"^sha1-[0-9a-fA-F]{40}$"#),
+                  let owner = fields["owner_id"].flatMap(UInt64.init), owner > 0,
+                  let repository = fields["repo_id"].flatMap(UInt64.init), repository > 0 else { return nil }
+            return reference
+        })
+    }
+
+    func pins(_ reference: String, in workflow: String) -> Bool {
+        pinned.contains(reference) && workflows[workflow]?.contains(reference) == true
+    }
+
+    private static func section(_ name: String, in lines: [WorkflowInspection.Line]) -> [String: [WorkflowInspection.Line]] {
+        let headings = lines.indices.filter { lines[$0].indent == 0 && lines[$0].text == name + ":" }
+        guard headings.count == 1, let index = headings.first else { return [:] }
+        let body = Array(lines.dropFirst(index + 1).prefix { $0.indent > 0 })
+        guard let indent = body.first?.indent else { return [:] }
+        let entries = body.indices.filter { body[$0].indent == indent }
+        var result: [String: [WorkflowInspection.Line]] = [:]
+        for (offset, start) in entries.enumerated() {
+            let heading = body[start].text
+            guard heading.hasSuffix(":"), let key = InspectionConfig.scalar(String(heading.dropLast())), result[key] == nil else { return [:] }
+            let end = offset + 1 == entries.count ? body.count : entries[offset + 1]
+            result[key] = Array(body[(start + 1)..<end])
+        }
+        return result
     }
 }
 

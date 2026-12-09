@@ -359,7 +359,7 @@ private extension RepositoryCheck {
         case "files.oversized": "Git tracks files larger than 10 MiB, which can make the repository heavy to download. The size limit can be changed in .repoman.json."
         case "files.projectReferences": "Project or workflow settings refer to local files or folders that cannot be found, such as workspace packages, scripts, or action files."
         case "dependencies.manager": "The declared package manager, lockfiles, or automated install commands are missing or inconsistent, so dependencies may be installed differently."
-        case "dependencies.safeguards": "Dependency settings lack required protections, such as waiting seven days before using new releases or blocking risky package sources and install scripts."
+        case "dependencies.safeguards": "Dependency settings lack required protections, such as waiting 24 hours before using new releases or blocking risky package sources and install scripts."
         case "dependencies.lockfile": "A dependency list has no matching lockfile tracked by Git. Lockfiles record exact package versions so installs can be repeated."
         case "dependencies.sources": "Dependencies use Git repositories, URLs, local paths, custom package registries, or exceptions to the release-age rule that need review."
         case "dependencies.lockfileDrift": "The project's dependency list and lockfile specify different packages or versions, so installs may not match the declared requirements."

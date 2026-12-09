@@ -127,7 +127,7 @@ final class GoReleaseEvidenceTests: XCTestCase {
             request: request, manifest: manifest, deadline: Date().addingTimeInterval(20))
     }
     func testOldCommitWithRecentIndexObservationDoesNotProveAgeOrYoungPublication() async {
-        let value = await evaluate(GoEvidenceFixture.registry(seen: "2026-10-28T00:00:00Z"))
+        let value = await evaluate(GoEvidenceFixture.registry(seen: "2026-10-29T00:00:00Z"))
         XCTAssertNil(value.ageEligible); XCTAssertNil(value.publishedAt); XCTAssertNotNil(value.unknownReason)
     }
     func testOldPublicObservationProvesMinimumAgeWithoutInventingPublicationTime() async {

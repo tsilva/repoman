@@ -491,7 +491,7 @@ class CLITests(unittest.TestCase):
         self.assertEqual(evidence['baseCommit'], base)
         self.assertEqual(evidence['candidateHead'], base)
         self.assertTrue(evidence['includesWorkingTree'])
-        self.assertEqual(evidence['minimumAgeDays'], 2)
+        self.assertEqual(evidence['minimumAgeDays'], 1)
         self.assertEqual(evidence['introduced'], [])
         self.assertEqual({x['side'] for x in evidence['inputs']}, {'base', 'candidate'})
         self.assertTrue(all(len(x['sha256']) == 64 for x in evidence['inputs']))
@@ -690,7 +690,7 @@ empty = []
         self.assertEqual(before.returncode, 1, before.stderr)
         self.assertTrue(next(c for c in json.loads(before.stdout)['checks']
                              if c['id'] == 'dependencies.safeguards')['findings'])
-        (self.repo / '.npmrc').write_text('min-release-age=10080\nignore-scripts=true\n')
+        (self.repo / '.npmrc').write_text('min-release-age=1\nignore-scripts=true\n')
         after = self.check(*checks)
         self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
         self.assertTrue(all(c['status'] == 'passed' for c in json.loads(after.stdout)['checks']))

@@ -214,7 +214,7 @@ enum RegistryReleaseEvidence {
         guard let published, published <= at else {
             result.unknownReason = "Publication timestamps are missing, invalid or later than the observation time."; return result
         }
-        result.publishedAt = published; result.eligibleAt = published.addingTimeInterval(Double(RepositoryReleaseAgeChecks.minimumAgeSeconds))
+        result.publishedAt = published; result.eligibleAt = published.addingTimeInterval(TimeInterval(RepositoryReleaseAgeChecks.minimumAgeSeconds))
         result.ageEligible = at >= result.eligibleAt!
         return result
     }

@@ -40,7 +40,7 @@ final class DependencyComparisonCapture: @unchecked Sendable {
 
 enum RepositoryReleaseAgeChecks {
     static let id = "dependencies.releaseAge"
-    static let minimumAgeDays = 2
+    static let minimumAgeDays = 1
     static let minimumAgeHours = minimumAgeDays * 24
     static let minimumAgeMinutes = minimumAgeHours * 60
     static let minimumAgeSeconds = minimumAgeMinutes * 60
@@ -198,7 +198,7 @@ enum RepositoryReleaseAgeChecks {
                 }
                 var exception: String?
                 if verdict.ageEligible == false {
-                    let finding = CheckSupport.finding(context, id, key + "#age", "Introduced dependency is younger than 48 hours",
+                    let finding = CheckSupport.finding(context, id, key + "#age", "Introduced dependency is younger than 24 hours",
                         key + " was published at " + iso(verdict.publishedAt!) + "; eligible at " + iso(verdict.eligibleAt!) + ". Compared with " + base + " at " + iso(checkedAt) + ".", .setup, "clock.badge.exclamationmark", severity: .blocked)
                     let kept = validExceptions ? context.applyingExceptions([finding], policy: policy) : [finding]
                     if kept.isEmpty { exception = exceptionMap[finding.subject] } else { findings += kept }
