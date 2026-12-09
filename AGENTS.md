@@ -2,8 +2,8 @@
 
 ## Project skills
 
-- Use `$private-skills_repo-maintenance` from `/Users/tsilva/.codex/skills/private-skills/private-skills_repo-maintenance/SKILL.md` for iterative CLI-driven repository maintenance. The shared skill assesses checker quality first, repairs confirmed checker problems within authorized scope, and reruns before proposing repository fixes. Ambiguous policy changes or expanded scope require a user decision. Maintain the workflow in `private-skills`.
-- Use `.codex/skills/repoman_build-release/SKILL.md` for `/repoman_build-release` and for RepoMan release builds, packaging, or GitHub publication. A bare invocation builds, verifies, and publishes entirely in GitHub Actions; explicitly local builds use the helper without publishing. Validation and dry runs also build in Actions. Pushing a version tag is the publication trigger.
+- Use `$private-skills_repo-maintenance` from `/Users/tsilva/.agents/skills/private-skills_repo-maintenance/SKILL.md` for iterative CLI-driven repository maintenance. The shared skill assesses checker quality first, repairs confirmed checker problems within authorized scope, and reruns before proposing repository fixes. Ambiguous policy changes or expanded scope require a user decision. Maintain the workflow in `private-skills`.
+- Use `.agents/skills/repoman_build-release/SKILL.md` for `/repoman_build-release` and for RepoMan release builds, packaging, or GitHub publication. A bare invocation builds, verifies, and publishes entirely in GitHub Actions; explicitly local builds use the helper without publishing. Validation and dry runs also build in Actions. Pushing a version tag is the publication trigger.
 
 ## Project layout
 
@@ -71,6 +71,6 @@ render_repoman_json | diff -u .repoman.json -
 ## Shared release procedure
 
 The project `repoman_build-release` skill composes `$private-skills_release-workflow` from
-`/Users/tsilva/.codex/skills/private-skills/private-skills_release-workflow/SKILL.md`.
+`/Users/tsilva/.agents/skills/private-skills_release-workflow/SKILL.md`.
 Read both for release work; keep project commands, version policy, artifact
 requirements, and approval gates in the project adapter.

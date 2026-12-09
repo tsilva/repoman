@@ -43,7 +43,7 @@ swiftc -parse-as-library RepoManCore/AppUpdate.swift \
 .build/verify-app-update DerivedData/Build/Products/Debug.noindex/RepoMan.app
 
 # Test and package an Apple Silicon DMG with a SHA-256 checksum
-bash .codex/skills/repoman_build-release/scripts/build-release.sh
+bash .agents/skills/repoman_build-release/scripts/build-release.sh
 ```
 
 ## Architecture

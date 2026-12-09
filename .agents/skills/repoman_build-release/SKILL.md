@@ -6,7 +6,7 @@ description: Build, publish, verify, and install RepoMan macOS releases, replaci
 # Build Release
 
 Read and apply the shared `$private-skills_release-workflow` skill at
-`/Users/tsilva/.codex/skills/private-skills/private-skills_release-workflow/SKILL.md`. It owns common preflight,
+`/Users/tsilva/.agents/skills/private-skills_release-workflow/SKILL.md`. It owns common preflight,
 publication safeguards, `$private-skills_push` integration, monitoring, and verification. This
 adapter owns RepoMan's commands, version policy, and artifact requirements.
 
@@ -28,7 +28,7 @@ releases before selecting a version.
 Read the two committed `MARKETING_VERSION` values without running Xcode:
 
 ```bash
-python3 .codex/skills/repoman_build-release/scripts/release-version.py
+python3 .agents/skills/repoman_build-release/scripts/release-version.py
 ```
 
 Both build configurations must have the same `X.Y.Z` version. Honor an explicit
@@ -88,7 +88,7 @@ For a dry run, release candidate validation, or a build-only request using the
 committed source, dispatch the latest upstream `main` commit:
 
 ```bash
-bash .codex/skills/repoman_build-release/scripts/validate-release.sh
+bash .agents/skills/repoman_build-release/scripts/validate-release.sh
 ```
 
 This launcher performs only Git/GitHub operations locally. It may run while the
@@ -107,7 +107,7 @@ reporting the successful run, artifact names, and that nothing was published.
 Only when the user explicitly requests a local build, run:
 
 ```bash
-bash .codex/skills/repoman_build-release/scripts/build-release.sh
+bash .agents/skills/repoman_build-release/scripts/build-release.sh
 ```
 
 It requires macOS and Xcode 27 and performs the same build and artifact checks
