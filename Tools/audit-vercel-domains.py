@@ -195,7 +195,8 @@ def read_manifest(source):
         raise ValueError("Unsupported JSON manifest version")
     if not set(obj) <= {"version", "short-name", "tagline", "github-url", "vercel-project-id", "websites",
                        "ci", "exceptions", "notebooks", "stashAgeDays", "maximumTrackedFileBytes", "requiredFiles",
-                       "staleBranchAgeDays", "generatedFilePaths", "websitePolicy", "privateNamePrefixes"}:
+                       "staleBranchAgeDays", "generatedFilePaths", "websitePolicy", "privateNamePrefixes",
+                       "productionVariableExceptions"}:
         raise ValueError("Unknown manifest fields")
     project_id = obj.get("vercel-project-id")
     if "vercel-project-id" in obj and (not isinstance(project_id, str) or not re.fullmatch(r"prj_[A-Za-z0-9]{1,124}", project_id)):

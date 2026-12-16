@@ -37,6 +37,9 @@ class DomainAuditTests(unittest.TestCase):
             source = json.dumps({"version": 1, "short-name": "app", "github-url": None,
                 "ci": {"components": [{"path": ".", "requires": ["test"]}]},
                 "privateNamePrefixes": ["private-"],
+                "productionVariableExceptions": {"prj_fixture": {"PROVIDER_KEY": {
+                    "type": "secret", "source": "Native integration",
+                    "ownerApproval": "https://github.com/example/app/issues/1"}}},
                 "websitePolicy": {"telemetryDefaults": {"ga4": "required", "sentry": "required"}},
                 "requiredFiles": [{"name": "README", "names": ["README.md"]}],
                 "websites": {"app.tsilva.eu": {"url": "https://app.tsilva.eu/",
