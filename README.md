@@ -7,7 +7,10 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/tsilva/repoman/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/tsilva/repoman/ci.yml?branch=main&amp;label=CI" alt="CI workflow status on main" /></a>
+  <a href="https://github.com/tsilva/repoman/releases/latest"><img src="https://img.shields.io/github/v/release/tsilva/repoman?label=Release" alt="Latest GitHub release" /></a>
   <a href="https://github.com/tsilva/repoman/blob/main/RepoMan.xcodeproj/project.pbxproj"><img src="https://img.shields.io/badge/macOS-27%2B-blue" alt="Requires macOS 27 or newer" /></a>
+  <a href="https://github.com/tsilva/repoman/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT license" /></a>
 </p>
 
 RepoMan is a macOS dashboard for developers managing several Git repositories.
