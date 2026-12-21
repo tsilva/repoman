@@ -69,6 +69,9 @@ The CLI uses the same detectors and repository exceptions as the dashboard. Safe
 
 ## Shared workflow impact
 
+See [Recurring repository reviews](maintenance.md) for automatic enrollment,
+change proposals, state and coverage limits.
+
 Use Python 3.11 or later with PyYAML 6, Git and a trusted local object store for the shared repository. The tools read Git objects without checking out or executing workflows. Supply reviewed full commit IDs. Include historical and nested pins outside the default branch in the object store. A shallow clone can leave gaps.
 
 ```sh

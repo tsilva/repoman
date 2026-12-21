@@ -50,15 +50,16 @@ def query(items):
         else:
             if not SHA.fullmatch(sha):
                 raise ValueError("invalid SHA")
-            fields = """isPrivate isFork homepageUrl defaultBranchRef{name target{oid}}
+            fields = """isPrivate isFork homepageUrl description defaultBranchRef{name target{oid ... on Commit {statusCheckRollup{state}}}}
                 pullRequests(states:OPEN,first:50){pageInfo{hasNextPage}
                 nodes{number author{login} baseRefOid headRefOid
                 files(first:30){pageInfo{hasNextPage} nodes{path}}
                 commits(first:1){nodes{commit{parents(first:1){nodes{oid}}}}}}}"""
             for key, path in FIELDS.items():
                 fields += ' %s:object(expression:"%s:%s"){... on Blob{text isTruncated}}' % (key, sha, path)
-            fields += ' wf:object(expression:"%s:.github/workflows"){... on Tree{entries{name type object{... on Blob{text isTruncated}}}}}' % sha
-            fields += ' root:object(expression:"%s:"){... on Tree{entries{name}}}' % sha
+            fields += ' wf:object(expression:"%s:.github/workflows"){... on Tree{entries{name mode type object{... on Blob{text isTruncated}}}}}' % sha
+            fields += ' config:object(expression:"%s:.github"){... on Tree{entries{name mode}}}' % sha
+            fields += ' root:object(expression:"%s:"){... on Tree{entries{name mode}}}' % sha
         requests.append(header + fields + "}")
     data = json.loads(gh("graphql", "-f", "query=query{" + " ".join(requests) + "}"))["data"]
     return [data[f"r{i}"] for i in range(len(items))]
@@ -172,7 +173,7 @@ def compare_proposals(hub, repo, prs):
                                          for c in repo["calls"])))
 
 
-def scan(hub, active, registry):
+def scan(hub, active, registry, inspect=None):
     for start in range(0, len(active), 6):
         names = list(active)[start:start+6]
         try:
@@ -198,6 +199,8 @@ def scan(hub, active, registry):
                 except (ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
                     result["gaps"].append("PR evidence unavailable")
                 result["gaps"] = list(dict.fromkeys(result["gaps"]))
+                if inspect is not None:
+                    inspect(result, row)
                 yield result
             except (ValueError, AttributeError, KeyError, TypeError, RecursionError, yaml.YAMLError):
                 yield dict(repo=name, blocked="unverified metadata or malformed file")
