@@ -144,6 +144,23 @@ class ExportTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 patch_text(r,raw,B,None,B)
 
+    def test_grouped_edits_in_different_order_from_jobs(self):
+        from fleet_export import patch_text
+        r,raw=self.fixture()
+        src=SRC+"  check:\n    uses: tsilva/.github/.github/workflows/check.yml@"+A+"\n"
+        raw["wf"]["entries"][0]["object"]["text"]=src
+        r["calls"]=references({FILE:src},f.PREFIX)[0]
+        self.assertEqual(len(r["calls"]),2)
+        r["changes"]=[f.pin_plan(src,FILE,r["calls"][::-1],B,lambda _:True)]
+        r["proposal"]=f.digest([1,A,B,r["changes"],None])
+        with patch("fleet_export.pin_plan",side_effect=lambda *a:f.pin_plan(*a,checker=lambda _:True)):
+            self.assertEqual(patch_text(r,raw,B,None,B).count("@"+B),2)
+            edits=r["changes"][0]["edits"]
+            edits[1]["location"]=edits[0]["location"]
+            r["proposal"]=f.digest([1,A,B,r["changes"],None])
+            with self.assertRaises(ValueError):
+                patch_text(r,raw,B,None,B)
+
     def test_no_overwriting_new_or_changed_content(self):
         from fleet_export import patch_text
         r,raw=self.fixture()

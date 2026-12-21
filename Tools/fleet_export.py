@@ -34,8 +34,12 @@ def patch_text(row, raw, target, bootstrap, pin):
         require(PLAIN.fullmatch(name) and entries[name]["mode"] in (33188,33261), "unsafe path")
         source = entries[name]["object"]["text"]
         edits = plan["edits"]
-        selected = [c for c in row["calls"] if c["file"]==name and c["location"] in
-                    {e["location"] for e in edits}]
+        # Groups can list components in a different order than the caller's jobs.
+        available = {c["location"]:c for c in row["calls"] if c["file"] == name}
+        locations = [edit["location"] for edit in edits]
+        require(len(set(locations)) == len(locations) and set(locations) <= available.keys(),
+                "duplicate or unknown pin location")
+        selected = [available[location] for location in locations]
         actual = pin_plan(source,name,selected,target)
         require(all(plan[k]==v for k,v in actual.items()), "pin proposal changed")
         result = source
