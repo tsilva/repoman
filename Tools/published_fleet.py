@@ -167,7 +167,7 @@ def compare_proposals(hub, repo, prs):
                     continue
                 repo["dependencies"].append(dict(number=pr["number"], head=pr["headRefOid"],
                     base=pr["baseRefOid"], parent=parent, file=path, location=loc, component=component,
-                    old=a["pin"], target=b["pin"], callerChanged=a["caller"] != b["caller"],
+                    old=a["pin"], target=b["pin"], source=b["source"], callerChanged=a["caller"] != b["caller"],
                     currentReference=any(c["component"] == component and c["pin"] == a["pin"] and
                                          c["file"] == path.split("/")[-1] and c["location"] == loc
                                          for c in repo["calls"])))
@@ -194,6 +194,10 @@ def scan(hub, active, registry, inspect=None):
                 result = summarize(hub, registry, name, sha, row)
                 bots = [p for p in row["pullRequests"]["nodes"] if
                         (p["author"] or {}).get("login") in ("dependabot", "dependabot[bot]")]
+                result["dependabot"] = [
+                    dict(number=p["number"], head=p["headRefOid"], base=p["baseRefOid"],
+                         files=digest(sorted(f["path"] for f in p["files"]["nodes"])),
+                         truncated=p["files"]["pageInfo"]["hasNextPage"]) for p in bots]
                 try:
                     compare_proposals(hub, result, bots)
                 except (ValueError, KeyError, TypeError, IndexError, subprocess.SubprocessError):
@@ -249,3 +253,30 @@ if __name__ == "__main__":
         sys.exit(main())
     except (OSError, KeyError, ValueError, subprocess.SubprocessError):
         sys.exit("Cannot read verified GitHub inventory or hub revisions. No alternate credentials attempted.")
+
+
+def signals(active):
+    """Cheap polling inputs only. Never grant publication authority from this result."""
+    result = {}
+    names = sorted(active)
+    for start in range(0, len(names), 15):
+        batch = names[start:start+15]
+        fields = []
+        for i, name in enumerate(batch):
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+                raise ValueError("invalid name")
+            fields.append('r%d:repository(owner:"tsilva",name:"%s"){' % (i, name) + """
+                databaseId nameWithOwner isArchived isPrivate homepageUrl description
+                defaultBranchRef{name target{oid ... on Commit{statusCheckRollup{state}}}}
+                pullRequests(states:OPEN,first:50){totalCount nodes{number headRefOid baseRefName}}
+            }""")
+        data = json.loads(gh("graphql", "-f", "query=query{"+" ".join(fields)+"}"))["data"]
+        for i, name in enumerate(batch):
+            row = data["r"+str(i)]
+            if (not row or row["databaseId"] != active[name] or row["isArchived"]
+                    or row["nameWithOwner"] != "tsilva/"+name):
+                raise ValueError("changed repository identity")
+            # Persist no descriptions, URLs or branch payloads.
+            ref = row["defaultBranchRef"]
+            result[name] = dict(head=ref["target"]["oid"] if ref else None, stamp=digest(row))
+    return result

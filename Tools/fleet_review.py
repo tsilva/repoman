@@ -275,7 +275,9 @@ def provider(rows, read_projects, read_domains):
                                sha=sha if SHA.fullmatch(sha) else None, run=run if run.isdecimal() else None)
         if hosts != row["hosts"]:
             row["findings"].append("reconcile provider and manifest domains")
-        if not all(row["provider"].values()):
+        # Absent attempt metadata can only be resolved by a successful first
+        # run at the exact commit. The host checks it before marking verified.
+        if not t.get("id") or not all(v for k,v in row["provider"].items() if k != "attempt"):
             row["gaps"].append("verify prebuilt Actions deployment")
     for row in rows:
         if row.get("hosts") and "provider" not in row:
@@ -320,10 +322,14 @@ def collect(hub, rev, active, tagline, bootstrap, deferred=()):
         if any(x in g for g in row["gaps"] for x in
                ("identity","binding","two Dependabot","unreadable","indirect","unsupported","exceptions","head changed")):
             return
-        if row["hosts"] or row["registered"] or row["lock"] or row.get("project"):
+        if row["lock"]:
             return
         try:
             create = bootstrap(row, raw, settings["workflows"]["bootstrapRevision"])
+            if row["hosts"] or row["registered"] or row.get("project"):
+                row["siteSetup"] = True
+                # Delivery callers and identities need the separate site installer.
+                create = {k:v for k,v in create.items() if not k.startswith(".github/workflows/")}
             if create:
                 verify_additions(create)
                 row["additions"] = create
@@ -356,8 +362,29 @@ def collect(hub, rev, active, tagline, bootstrap, deferred=()):
         if row["fork"]:
             row.pop("project", None)
         row["observeOnly"] = row["repo"] in deferred or row["fork"]
+        row["onboarding"] = onboarding(row)
         if row.get("changes") or row.get("additions"):
             row["proposal"] = digest([row["id"], row["head"], rev, row.get("changes"), row.get("additions")])
     return dict(schema=1, revision=rev, policy=digest([settings,owner]), repositories=all_rows,
                 groups=groups, proposed=prs, standards=settings["production"],
                 bootstrapRevision=settings["workflows"]["bootstrapRevision"])
+
+
+def onboarding(row):
+    """Derive setup work from verified remote evidence. Never guess site ownership."""
+    if row.get("blocked") or row.get("observeOnly") or row["repo"] == ".github":
+        return []
+    files = set(row.get("files", []))
+    steps = []
+    if "README.md" not in files:
+        steps.append("supply artwork, tagline and first-use instructions")
+    if row.get("private") and row.get("additions"):
+        steps.append("keep private application CI off")
+    if row.get("hosts") or row.get("registered"):
+        if not row.get("registered"):
+            steps.append("verify delivery registration or reviewed exception")
+        if not row.get("hosts"):
+            steps.append("confirm hostname and telemetry expectations")
+    elif "vercel.json" in files:
+        steps.append("confirm protected site setup and host before delivery")
+    return steps

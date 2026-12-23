@@ -30,6 +30,32 @@ actionlint on a trusted host. Keep private reports outside published trees.
    is current. Replaced evidence, unavailable inputs and archive transitions
    cannot prove remediation.
 
+## Decision queue
+
+The host checks published heads, rollup states, visibility, metadata and open
+PR revisions between full reviews. A changed input triggers another review.
+If an input changes during collection, the corresponding proposals are
+withheld and the next cycle revisits that repository. Exports require a
+successful full review less than 24 hours old, unchanged live inputs, the
+same protected hub revision and the original published base.
+
+The private report groups publication drafts by purpose, visibility and
+potential effects. Each entry binds a numeric repository ID, branch, revision,
+file list and proposal digest. Compare overlapping PRs before preparing
+another change. Groups are review aids. Approval, full dependency audits,
+minimum package age, exact-head checks and provider authorization still apply.
+
+Routine changes accumulate for a weekly review. New confirmed findings
+are eligible for immediate local notification. A PR rebase that preserves
+the compared workflow content retains its decision while the exact PR head
+in the evidence changes. No match automatically closes a PR.
+
+A private host may supply read-only workflow status and open dependency
+alerts. Verify coverage and timestamps before relying on them. A disabled
+application workflow can coexist with secret scanning and dependency alerts.
+Missing delivery attempt metadata can only be reconciled with an exact
+successful first attempt. Later attempts need explicit matching evidence.
+
 ## Distribution and review
 
 Group each shared component by previous revision. A direct change, nested
@@ -67,5 +93,5 @@ A repository without a verified mapping needs an identity review.
 Run the offline regression suite from `Tools/`.
 
 ```sh
-python3 -B -m unittest test_workflow_impact test_fleet_review test_audit_vercel_domains
+python3 -B -m unittest test_workflow_impact test_fleet_review test_fleet_decisions test_audit_vercel_domains
 ```

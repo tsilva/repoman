@@ -1,11 +1,12 @@
 """Revalidate a prepared review against the published base and export changes to private scratch."""
+from datetime import datetime, timezone
 import difflib
 import json
 import os
 import re
 
 from fleet_review import PLAIN, REGISTRY, policy, pin_plan, require, verify_additions
-from published_fleet import Hub, gh, query, summarize
+from published_fleet import Hub, gh, query, signals, summarize
 from workflow_impact import SHA, digest
 
 
@@ -22,6 +23,8 @@ def patch_text(row, raw, target, bootstrap, pin):
     output = []
     if row.get("additions"):
         create = bootstrap(row, raw, pin)
+        if row.get("hosts") or row.get("registered") or row.get("siteSetup"):
+            create = {k:v for k,v in create.items() if not k.startswith(".github/workflows/")}
         require(create == row["additions"], "setup drift")
         verify_additions(create)
         for file, text in sorted(create.items()):
@@ -61,8 +64,12 @@ def export(store, name, bootstrap, root):
     require(PLAIN.fullmatch(name) and name not in (".",".."), "invalid repository")
     data = store.read("state.json")
     require(store.read("health.json").get("status") in ("review","discovery"),"incomplete review")
+    age = (datetime.now(timezone.utc)-datetime.fromisoformat(data["checked"])).total_seconds()
+    require(0 <= age < 86400, "refresh stale report")
     row, = [r for r in data["repositories"] if r["repo"] == name]
     require(not row.get("blocked") and row.get("proposal"), "no proposal")
+    require(signals({name:row["id"]})[name] == data.get("signals",{}).get(name),
+            "repository or open PR changed, refresh review")
     target = data["revision"]
     hub = Hub(store.path/"hub.git")
     require(hub.git("rev-parse","refs/heads/main").decode().strip()==target,"refresh baseline")
