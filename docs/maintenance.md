@@ -1,5 +1,7 @@
 # Recurring repository reviews
 
+Use [repoman review](fleet-review.md) to evaluate health, telemetry, usage or all three from local evidence.
+
 The fleet tools extend the [published caller comparison](development.md#shared-workflow-impact).
 They run separately from the macOS app and never change a monitored checkout.
 Use Python 3.11 or newer, PyYAML 6, Git, an authenticated GitHub CLI and

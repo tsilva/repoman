@@ -23,6 +23,7 @@
 		A10000000000000000000001 /* RepoManApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000001 /* RepoManApp.swift */; };
 		A10000000000000000000002 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000002 /* Theme.swift */; };
 		A10000000000000000000003 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000003 /* ContentView.swift */; };
+		A195BA0BB145C24D6986FED2 /* MaintenanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B195BA0BB145C24D6986FED2 /* MaintenanceView.swift */; };
 		A10000000000000000000004 /* RepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000004 /* RepositoryStore.swift */; };
 		A10000000000000000000005 /* RepositoryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000005 /* RepositoryModels.swift */; };
 		A10000000000000000000006 /* GitRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000006 /* GitRunner.swift */; };
@@ -93,6 +94,7 @@
 		B10000000000000000000001 /* RepoManApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepoManApp.swift; sourceTree = "<group>"; };
 		B10000000000000000000002 /* Theme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Theme.swift; sourceTree = "<group>"; };
 		B10000000000000000000003 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		B195BA0BB145C24D6986FED2 /* MaintenanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MaintenanceView.swift; sourceTree = "<group>"; };
 		B10000000000000000000004 /* RepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryStore.swift; sourceTree = "<group>"; };
 		B10000000000000000000005 /* RepositoryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryModels.swift; sourceTree = "<group>"; };
 		B10000000000000000000006 /* GitRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitRunner.swift; sourceTree = "<group>"; };
@@ -166,6 +168,7 @@
 				B20000000000000000000002 /* AboutView.swift */,
 				B10000000000000000000002 /* Theme.swift */,
 				B10000000000000000000003 /* ContentView.swift */,
+				B195BA0BB145C24D6986FED2 /* MaintenanceView.swift */,
                 B73200000000000000000002 /* RepositoryInboxStore.swift */,
                 B73200000000000000000003 /* RepositoryInboxesView.swift */,
 				D73100000000000000000003 /* WebsiteTrafficView.swift */,
@@ -383,6 +386,7 @@
 				A20000000000000000000002 /* AboutView.swift in Sources */,
 				A10000000000000000000002 /* Theme.swift in Sources */,
 				A10000000000000000000003 /* ContentView.swift in Sources */,
+				A195BA0BB145C24D6986FED2 /* MaintenanceView.swift in Sources */,
                 A73200000000000000000001 /* RepositoryInbox.swift in Sources */,
                 A73200000000000000000002 /* RepositoryInboxStore.swift in Sources */,
                 A73200000000000000000003 /* RepositoryInboxesView.swift in Sources */,

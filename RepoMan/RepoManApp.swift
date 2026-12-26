@@ -35,6 +35,9 @@ struct RepoManApp: App {
                 }
             }
             CommandMenu("Repositories") {
+                Button("Maintenance…") { openWindow(id: "maintenance") }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .disabled(store.isDemo)
                 Button("Choose Folder…") { store.chooseFolder() }
                     .keyboardShortcut("o")
                 Button(inboxRefresh != nil ? "Refresh Inboxes" : (websiteTrafficRefresh == nil ? "Refresh Overview" : "Refresh Website Traffic")) {
@@ -45,6 +48,15 @@ struct RepoManApp: App {
                     .disabled(inboxRefresh == nil && websiteTrafficRefresh == nil && (store.folder == nil || store.isScanning || store.isFetching))
             }
         }
+
+        Window("Maintenance", id: "maintenance") {
+            if store.isDemo {
+                Text("Maintenance is unavailable in demo mode.")
+            } else {
+                MaintenanceView().frame(minWidth: 820, minHeight: 540).preferredColorScheme(.dark)
+            }
+        }
+        .defaultSize(width: 980, height: 680)
 
         Window("About RepoMan", id: "about") {
             AboutView()

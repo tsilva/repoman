@@ -255,6 +255,33 @@ if __name__ == "__main__":
         sys.exit("Cannot read verified GitHub inventory or hub revisions. No alternate credentials attempted.")
 
 
+def pull_signals(row):
+    """Include just enough exact-head evidence for the offline review. Never ingest PR text."""
+    prs = row["pullRequests"]
+    nodes = prs.get("nodes", [])
+    ref = row.get("defaultBranchRef")
+    if not ref or len(nodes) != prs.get("totalCount"):
+        return None
+    base = ref["target"]
+    results = []
+    for pr in nodes:
+        author = pr.get("author") or {}
+        if author.get("__typename") != "Bot" or author.get("login") not in ("dependabot", "dependabot[bot]"):
+            continue
+        if (pr["isDraft"] or pr["baseRefName"] != ref["name"]
+                or (pr["headRepository"] or {}).get("databaseId") != row["databaseId"]
+                or len(pr["commits"]["nodes"]) != 1):
+            continue
+        head = pr["commits"]["nodes"][0]["commit"]
+        if head["oid"] != pr["headRefOid"]:
+            continue
+        states = [(c.get("statusCheckRollup") or {}).get("state") for c in (base, head)]
+        results.append(dict(number=pr["number"], head=head["oid"], base=pr["baseRefOid"],
+                            baseTree=base["tree"]["oid"], headTree=head["tree"]["oid"],
+                            checks="SUCCESS" if states == ["SUCCESS", "SUCCESS"] else "review"))
+    return sorted(results, key=lambda x: x["number"])
+
+
 def signals(active):
     """Cheap polling inputs only. Never grant publication authority from this result."""
     result = {}
@@ -267,8 +294,10 @@ def signals(active):
                 raise ValueError("invalid name")
             fields.append('r%d:repository(owner:"tsilva",name:"%s"){' % (i, name) + """
                 databaseId nameWithOwner isArchived isPrivate homepageUrl description
-                defaultBranchRef{name target{oid ... on Commit{statusCheckRollup{state}}}}
-                pullRequests(states:OPEN,first:50){totalCount nodes{number headRefOid baseRefName}}
+                defaultBranchRef{name target{oid ... on Commit{tree{oid} statusCheckRollup{state}}}}
+                pullRequests(states:OPEN,first:50){totalCount nodes{number headRefOid baseRefName baseRefOid
+                    author{__typename login} isDraft headRepository{databaseId}
+                    commits(last:1){nodes{commit{oid tree{oid} statusCheckRollup{state}}}}}}
             }""")
         data = json.loads(gh("graphql", "-f", "query=query{"+" ".join(fields)+"}"))["data"]
         for i, name in enumerate(batch):
@@ -278,5 +307,6 @@ def signals(active):
                 raise ValueError("changed repository identity")
             # Persist no descriptions, URLs or branch payloads.
             ref = row["defaultBranchRef"]
-            result[name] = dict(head=ref["target"]["oid"] if ref else None, stamp=digest(row))
+            result[name] = dict(head=ref["target"]["oid"] if ref else None, stamp=digest(row),
+                                pulls=pull_signals(row))
     return result

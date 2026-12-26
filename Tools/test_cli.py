@@ -859,5 +859,282 @@ empty = []
             self.assertNotIn(str(self.repo), check['reason'])
 
 
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.stamp = now.isoformat()
+        self.old = (now - timedelta(days=32)).isoformat()
+        self.sha = 'a'*40
+        self.host = 'example.test'
+        self.health = dict(status='review', checked=self.stamp, active=1)
+        self.row = dict(repo='example', id=2, private=True, privateCI={'ci.yml':'disabled_manually'},
+                        head=self.sha, ci='SUCCESS', hosts=[self.host], findings=[], gaps=[], dependabot=[],
+                        advisories=dict(checked=self.stamp, alerts=[]),
+                        telemetry={self.host:dict(ga4='required', sentry='required')},
+                        provider=dict(verified=True, ready=True, sha=self.sha, run='12', verifiedAttempt=1,
+                                      domainsChecked=self.stamp, evidenceTime=self.stamp, hosts=[self.host]))
+        self.state = dict(schema=1, revision='b'*40, checked=self.stamp, repositories=[self.row],
+                          members={'2':'example'}, signals={'example':dict(head=self.sha)}, coverage=[],
+                          checker='c'*64, policy='p', issues={'accent':'tést · 🐍'}, batches=[], proposed=[])
+        service = dict(configured=True, transport=True, receipt=True)
+        self.site = dict(host=self.host, release=self.sha, observed=self.stamp, available=True,
+                         protected=True, promoted=True, assets=True, fresh=True, issues=0,
+                         ga4=dict(service, pageViews=1), sentry=service)
+        self.usage = dict(provider='vercel', account='shared', metric='transfer', unit='GB', kind='fixed',
+                          start=(now-timedelta(days=5)).isoformat(), end=(now+timedelta(days=5)).isoformat(),
+                          observed=self.stamp, used=22, limit=100, complete=True, representative=True)
+        self.data = dict(schema=1, sites=[self.site], usage=[self.usage])
+        self.save()
+
+    def save(self):
+        fields = ['checked','checker','policy','issues','batches','signals','proposed']
+        raw = json.dumps([self.state[k] for k in fields], sort_keys=True).encode()
+        self.state['snapshot'] = hashlib.sha256(raw).hexdigest()
+        for key in ('health', 'state'):
+            (self.root/(key+'.json')).write_text(json.dumps(getattr(self,key)))
+
+    def review(self, *args, code=0, data=True):
+        cmd = [BINARY,'review',*args,'--state-dir',self.root,'--format','json']
+        if data:
+            cmd += ['--evidence','-']
+        result = subprocess.run(cmd, input=json.dumps(self.data), capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout[:500])
+        if code == 2:
+            self.assertNotIn('secret-sentinel',result.stderr+result.stdout)
+            return
+        return json.loads(result.stdout)
+
+    def requests(self, *args, mode="telemetry"):
+        return json.loads(subprocess.check_output([BINARY, "review", mode, "--state-dir",
+            self.root, "--format", "requests", *args], timeout=30))
+
+    def test_reader_scope_and_aggregation(self):
+        from datetime import datetime, timedelta
+        plan = self.requests()
+        self.assertEqual(self.requests("--exclude", "example")["targets"], [])
+        ga, sentry = plan["targets"]
+        self.assertEqual([ga["service"], sentry["service"]], ["ga4", "sentry"])
+        self.assertEqual(ga["release"], self.sha)
+        now = datetime.fromisoformat(self.stamp)
+        traffic = dict(target=ga, observed=self.stamp, count=56, start=(now-timedelta(days=7)).isoformat(), end=self.stamp)
+        errors = dict(target=sentry, observed=self.stamp, count=0)
+        self.data = dict(schema=1, live=dict(snapshot=plan["snapshot"], readings=[traffic, errors]))
+        items = self.review("telemetry", code=3)["items"]
+        self.assertEqual([i["status"] for i in items], ["incomplete","incomplete","info","info"])
+        self.assertEqual(items[2]["values"]["hostPageViews"], 56)
+        self.assertEqual(items[3]["values"]["releaseErrors"], 0)
+        traffic["count"] = -1
+        self.review("telemetry", code=2)
+        traffic["count"] = 2
+        errors["target"] = ga
+        self.review("telemetry", code=2)
+        self.data["live"]["snapshot"] = "0"*64
+        self.assertNotIn("hostPageViews", json.dumps(self.review("telemetry", code=3)))
+
+    def test_reader_policy_and_release(self):
+        self.row["telemetry"][self.host] = dict(ga4="optional", sentry="disabled")
+        self.save()
+        self.assertEqual(self.requests()["targets"], [])
+        self.row["telemetry"][self.host]["ga4"] = "required"
+        self.row["provider"]["verifiedAttempt"] = 2
+        self.save()
+        self.assertEqual(self.requests()["targets"], [])
+
+    def test_charge_window_and_coverage(self):
+        from datetime import datetime, timedelta
+        day = (datetime.fromisoformat(self.stamp) - timedelta(days=1)).isoformat()
+        charge = dict(provider="vercel", currency="USD", start=day, end=self.stamp,
+                      observed=self.stamp, billed=1.5, effective=1.4)
+        self.data = dict(schema=1, charges=[charge])
+        items = self.review("costs", "--provider", "vercel", code=3)["items"]
+        self.assertEqual(items[0]["values"], dict(billed=1.5, effective=1.4))
+        self.assertEqual(items[1]["status"], "incomplete")
+        self.assertNotIn("billed", json.dumps(self.review("costs","--provider","neon",code=3)))
+        self.data["charges"].append(charge)
+        self.review("costs", code=2)
+
+    def test_closed_usage_never_forecasts_or_claims_quota_coverage(self):
+        from datetime import datetime, timedelta
+        end = (datetime.fromisoformat(self.stamp) - timedelta(days=1)).isoformat()
+        row = dict(self.usage, provider="cloudflare", kind="closed", end=end,
+                   representative=False, limit=None, complete=False)
+        self.data = dict(schema=1, usage=[row])
+        items = self.review("costs", "--provider", "cloudflare", code=3)["items"]
+        self.assertEqual(items[0]["values"], {"used": 22})
+        self.assertEqual(items[0]["status"], "incomplete")
+        for field in [dict(limit=50), dict(representative=True), dict(end=self.usage["end"])]:
+            self.data["usage"] = [dict(row, **field)]
+            self.review("costs", "--provider", "cloudflare", code=2)
+
+    def test_all_equivalent_to_independent_sections(self):
+        self.data['usage'] += [dict(self.usage,provider=p) for p in ('cloudflare','neon')]
+        before = {p:p.read_bytes() for p in self.root.iterdir()}
+        both = self.review('all')
+        self.assertEqual(both['eligible'],1)
+        for area in ('health','telemetry','costs'):
+            self.assertEqual([i for i in both['items'] if i['area']==area],self.review(area)['items'])
+        self.assertEqual(before,{p:p.read_bytes() for p in self.root.iterdir()})
+
+    def test_invalid_and_missing(self):
+        self.review('health','--remote','yes',code=2)
+        self.review('costs','--provider','other',code=2)
+        self.review('secret-sentinel',code=2)
+        self.review('health','--repo','example','--exclude','Example',code=2)
+        self.review('all',data=False,code=3)
+        (self.root/'state.json').unlink()
+        self.review('health',code=3)
+        self.review('costs','--provider','vercel')
+
+    def test_decisions_never_treat_static_matches_as_identical_trees(self):
+        path = ".github/workflows/ci.yml"
+        files = hashlib.sha256(json.dumps([path]).encode()).hexdigest()
+        pr = dict(number=4, head='e'*40, base=self.sha, files=files, truncated=False)
+        self.row.update(branch="main", dependabot=[pr])
+        change = dict(repo="example", number=4, head=pr["head"], base=self.sha, file=path,
+                      callerChanged=False, currentReference=True)
+        self.state["proposed"] = [dict(component=path, status="same-static-inputs", changed=[],
+                                            contracts=[], review=["runtime"], proposals=[change])]
+        self.save()
+        self.assertIn("runtime inputs", self.review("health")["decisions"][0]["action"])
+        key, = self.requests(mode="health")["pulls"]
+        result = dict(key=key, status="current", baseTree='f'*40, headTree='f'*40, checks="SUCCESS")
+        self.data["reconciliation"] = dict(observed=self.stamp, snapshot=self.state["snapshot"], results=[result])
+        group, = self.review("health")["decisions"]
+        self.assertEqual(group["audience"], "private")
+        self.assertIn("closure", group["action"])
+        result["checks"] = "review"
+        self.assertNotIn("closure", self.review("health")["decisions"][0]["action"])
+        result.update(checks="SUCCESS", headTree='a'*40)
+        self.assertNotIn("closure", self.review("health")["decisions"][0]["action"])
+        self.data["reconciliation"]["observed"] = self.old
+        self.assertNotIn("closure", self.review("health",code=3)["decisions"][0]["action"])
+        self.data["reconciliation"]["observed"] = self.stamp
+        key["id"] = 9
+        self.review("health",code=2)
+        del self.data["reconciliation"]
+        signal = dict(number=4, head=pr["head"], base=pr["base"], checks="SUCCESS",
+                      headTree="f"*40, baseTree="f"*40)
+        self.state["signals"]["example"]["pulls"] = [signal]
+        self.save()
+        self.assertIn("closure", self.review("health")["decisions"][0]["action"])
+        signal["head"] = "b"*40
+        self.save()
+        self.assertIn("Refresh", self.review("health", code=3)["decisions"][0]["action"])
+        pr["truncated"] = True
+        self.save()
+        self.assertEqual(self.requests(mode="health")["pulls"], [])
+        self.assertIn("Refresh", self.review("health",code=3)["decisions"][0]["action"])
+        self.assertEqual(self.review("health","--exclude","example",code=3)["decisions"], [])
+
+    def test_batches_bind_branch_identity_and_digest(self):
+        self.row.update(branch="main",proposal="a"*64)
+        entry = dict(repo="example", branch="main", base=self.sha, id=2, digest="a"*64,
+                     files=[".github/dependabot.yml"],existingPRs=[])
+        self.state["batches"] = [dict(draft="Update workflows", review="Check triggers",
+                                      audience="private", repositories=[entry])]
+        self.save()
+        self.assertEqual(self.review("health")["decisions"][0]["action"],"Update workflows")
+        entry["id"] = 10
+        self.save()
+        self.assertFalse(self.review("health",code=3)["decisions"])
+
+    def test_health_and_alerts(self):
+        self.row.update(ci='FAILURE',privateCI={'ci.yml':'active'})
+        alert = dict(number=7, id='GHSA-1234', package='example', fixed='2.0', severity='high')
+        self.row['advisories']['alerts']=[alert,dict(alert,number=8)]
+        self.save()
+        result = self.review('health',code=1)
+        items = [i for i in result['items'] if i['status']=='finding']
+        self.assertEqual([i['check'] for i in items],['privateCI','checks','advisory'])
+        self.assertIn('example#7, example#8',items[-1]['detail'])
+
+    def test_stale_moving_or_omitted(self):
+        self.state['checked']=self.old
+        self.health['status']='discovery'
+        self.save()
+        self.assertEqual(self.review('health',code=3)['eligible'],0)
+        self.state['checked']=self.stamp
+        self.state['signals']['example']['head']='c'*40
+        self.save()
+        self.assertEqual(self.review('telemetry',code=3)['held'],1)
+        self.assertNotIn('example.test',str(self.review('all','--exclude','Example',code=3)))
+        self.row['archived']=True
+        self.save()
+        self.assertEqual(self.review('health',code=3)['eligible'],0)
+
+    def test_corrupt_state_and_scanner(self):
+        self.state['policy']='secret-sentinel'
+        (self.root/'state.json').write_text(json.dumps(self.state))
+        self.review('health',code=2)
+        self.health.update(status='running',started=self.old)
+        self.save()
+        self.assertIn('stalled',self.review('health',code=3)['items'][0]['detail'])
+
+    def test_release_and_attempt(self):
+        self.row['provider']['verifiedAttempt']=2
+        self.save()
+        self.review('telemetry',code=3)
+        self.row['provider']['attempt']='2'
+        self.save()
+        self.review('telemetry')
+        self.site['release']='b'*40
+        self.review('telemetry',code=3)
+        self.site.update(release=self.sha, observed=self.old)
+        self.review('telemetry',code=3)
+
+    def test_service_verdicts(self):
+        self.site['ga4']['pageViews']=2
+        self.site['sentry'].pop('receipt')
+        r=self.review('telemetry',code=1)
+        self.assertEqual([v['status'] for v in r['items']],['finding','incomplete'])
+        self.row['telemetry'][self.host]=dict(ga4='disabled',sentry='optional')
+        self.save()
+        self.review('telemetry',code=1)
+        self.review('telemetry',data=False)
+        self.review('telemetry','--host','absent.test',code=3)
+
+    def test_limits_and_scope(self):
+        args=('costs','--provider','vercel')
+        self.usage['used']=55
+        v=self.review(*args,code=1)['items'][0]['values']
+        self.assertEqual((v['remaining'],v['linearForecast']),(45,110))
+        self.usage.update(kind='rolling')
+        self.assertNotIn('linearForecast',self.review(*args)['items'][0]['values'])
+        self.usage.update(limit=0)
+        self.assertNotIn('percent',self.review(*args,code=1)['items'][0]['values'])
+        self.usage.update(limit=None)
+        self.review(*args,code=3)
+        self.data['usage'].append(dict(self.usage))
+        self.review(*args,code=2)
+
+    def test_persistent_observations_and_override(self):
+        (self.root/'observations.json').write_text(json.dumps(self.data))
+        self.review('telemetry',data=False)
+        self.site['sentry']['receipt']=False
+        self.review('telemetry',code=1)
+        self.data['sites'].append(dict(self.site))
+        self.review('telemetry',code=2)
+
+    def test_held_costs_never_widen_selection(self):
+        self.data['usage'].append(dict(self.usage,repo="retired",used=500))
+        r=self.review('costs','--provider','vercel',code=3)
+        self.assertNotIn('retired',str(r))
+        self.assertNotIn('500',str([i.get('values') for i in r['items']]))
+        self.review('costs','--provider','vercel','--exclude','retired')
+        self.data['usage'][1]['repo']='example'
+        self.review('costs','--provider','vercel','--repo','example',code=1)
+
+    def test_missing_coverage_and_no_secret_echo(self):
+        self.health['status']='failed'
+        self.save()
+        self.review('health',code=3)
+        self.data['usage'][0]['account']='https://secret-sentinel.invalid'
+        self.review('costs',code=2)
+
+
 if __name__ == '__main__':
     unittest.main()

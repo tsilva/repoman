@@ -61,6 +61,25 @@ class Decisions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pub.signals({"test":4})
 
+    def test_private_pull_metadata_is_not_persisted(self):
+        base = dict(oid="a"*40,tree=dict(oid="c"*40),statusCheckRollup=dict(state="SUCCESS"))
+        head = dict(base,oid="b"*40)
+        pr = dict(author={"__typename":"Bot","login":"dependabot"}, number=4, headRefOid=head["oid"],
+                  baseRefOid=base["oid"], baseRefName="main", isDraft=False, headRepository=dict(databaseId=4),
+                  commits=dict(nodes=[dict(commit=head)]))
+        row = dict(databaseId=4,defaultBranchRef=dict(name="main",target=base),pullRequests=dict(totalCount=1,nodes=[pr]))
+        item, = pub.pull_signals(row)
+        self.assertEqual(item["checks"],"SUCCESS")
+        self.assertNotIn("author",item)
+        head.pop("statusCheckRollup")
+        self.assertEqual(pub.pull_signals(row)[0]["checks"],"review")
+        for change in (dict(isDraft=True),dict(headRepository=None),dict(headRefOid="d"*40),
+                       dict(author={"__typename":"User","login":"dependabot"})):
+            row["pullRequests"]["nodes"]=[dict(pr,**change)]
+            self.assertEqual(pub.pull_signals(row),[])
+        row["pullRequests"]["totalCount"]=51
+        self.assertIsNone(pub.pull_signals(row))
+
     def test_batch_isolation_and_overlap(self):
         def proposal(name,**kwargs):
             return dict(dict(repo=name,id=3,private=True,proposal="hash",branch="main",head="b",

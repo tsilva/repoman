@@ -7,7 +7,11 @@ import RepoManCore
 struct RepoManCLI {
     static let usage = """
     Usage: repoman check --repo PATH [--check ID ...] [--fetch] [--remote] [--base COMMIT] [--format text|json]
+           repoman review health|telemetry|costs|all [--state-dir DIR] [--evidence FILE|-] [--format text|json|requests]
+                          [--repo NAME ...] [--host HOST ...] [--provider NAME ...] [--exclude NAME ...]
            repoman --list-checks
+
+    Review evaluates local fleet state and normalized observations without network access or writes.
 
     Fresh repository checks using RepoManCore. Fetch refs only with --fetch; no install, commit, merge or push.
     Remote checks are skipped unless --remote permits read-only GitHub, Vercel inventory, public registry and OSV advisory requests and passive live-site visits.
@@ -27,7 +31,11 @@ struct RepoManCLI {
                 for check in RepositoryIssueCatalog.coverageCompatibilityChecks { print("\(check.id) [coverage alias]\t\(check.title)") }
                 return
             }
-            guard arguments.first == "check" else { throw CLIError.argument("Expected check command.") }
+            if arguments.first == "review" {
+                if arguments == ["review", "--help"] { print(usage); return }
+                exit(try FleetReview.run(Array(arguments.dropFirst())))
+            }
+            guard arguments.first == "check" else { throw CLIError.argument("Expected check or review command.") }
             var path: String?, base: String?, format = "text", remote = false, fetch = false, ids: Set<String> = []
             var index = 1
             var seen: Set<String> = []
